@@ -5,69 +5,154 @@ import { McpError, ErrorCode } from "@modelcontextprotocol/sdk/types.js";
 import { Client, ClientChannel } from 'ssh2';
 import { z } from 'zod';
 import { StdioServerTransport } from '@modelcontextprotocol/sdk/server/stdio.js';
+import { readFile } from 'fs/promises';
 
-// Example usage: node build/index.js --host=1.2.3.4 --port=22 --user=root --password=pass --key=path/to/key --timeout=5000 --disableSudo
-function parseArgv() {
-  const args = process.argv.slice(2);
-  const config: Record<string, string | null> = {};
-  for (const arg of args) {
-    if (arg.startsWith('--')) {
-      const equalIndex = arg.indexOf('=');
-      if (equalIndex === -1) {
-        // Flag without value
-        config[arg.slice(2)] = null;
-      } else {
-        // Key=value pair
-        config[arg.slice(2, equalIndex)] = arg.slice(equalIndex + 1);
-      }
+type ConfigKey = 'host' | 'port' | 'user' | 'password' | 'key' | 'suPassword' | 'sudoPassword' | 'timeout' | 'maxChars' | 'disableSudo';
+type ArgumentConfig = Partial<Record<ConfigKey, string | null>>;
+
+export interface RuntimeConfig {
+  host?: string;
+  port: number;
+  user?: string;
+  password?: string;
+  key?: string;
+  suPassword?: string;
+  sudoPassword?: string;
+  timeout: number;
+  maxChars: number;
+  disableSudo: boolean;
+}
+
+const environmentConfigNames = {
+  host: 'SSH_MCP_HOST',
+  port: 'SSH_MCP_PORT',
+  user: 'SSH_MCP_USER',
+  password: 'SSH_MCP_PASSWORD',
+  key: 'SSH_MCP_KEY',
+  suPassword: 'SSH_MCP_SU_PASSWORD',
+  sudoPassword: 'SSH_MCP_SUDO_PASSWORD',
+  timeout: 'SSH_MCP_TIMEOUT',
+  maxChars: 'SSH_MCP_MAX_CHARS',
+} as const satisfies Record<Exclude<ConfigKey, 'disableSudo'>, string>;
+
+// Example usage: node build/index.js --host=1.2.3.4 --port=22 --user=root --key=path/to/key --timeout=5000 --disableSudo
+export function parseArgv(args: string[] = process.argv.slice(2)): ArgumentConfig {
+  const config: ArgumentConfig = {};
+  for (const argument of args) {
+    if (!argument.startsWith('--')) continue;
+
+    const equalIndex = argument.indexOf('=');
+    if (equalIndex === -1) {
+      config[argument.slice(2) as ConfigKey] = null;
+    } else {
+      config[argument.slice(2, equalIndex) as ConfigKey] = argument.slice(equalIndex + 1);
     }
   }
   return config;
 }
-const isTestMode = process.env.SSH_MCP_TEST === '1';
-const isCliEnabled = process.env.SSH_MCP_DISABLE_MAIN !== '1';
-const argvConfig = (isCliEnabled || isTestMode) ? parseArgv() : {} as Record<string, string>;
 
-const HOST = argvConfig.host;
-const PORT = argvConfig.port ? parseInt(argvConfig.port) : 22;
-const USER = argvConfig.user;
-const PASSWORD = argvConfig.password;
-const SUPASSWORD = argvConfig.suPassword;
-const SUDOPASSWORD = argvConfig.sudoPassword;
-const DISABLE_SUDO = argvConfig.disableSudo !== undefined;
-const KEY = argvConfig.key;
-const DEFAULT_TIMEOUT = argvConfig.timeout ? parseInt(argvConfig.timeout) : 60000; // 60 seconds default timeout
-// Max characters configuration:
-// - Default: 1000 characters
-// - When set via --maxChars:
-//   * a positive integer enforces that limit
-//   * 0 or a negative value disables the limit (no max)
-//   * the string "none" (case-insensitive) disables the limit (no max)
-const MAX_CHARS_RAW = argvConfig.maxChars;
-const MAX_CHARS = (() => {
-  if (typeof MAX_CHARS_RAW === 'string') {
-    const lowered = MAX_CHARS_RAW.toLowerCase();
-    if (lowered === 'none') return Infinity;
-    const parsed = parseInt(MAX_CHARS_RAW);
-    if (isNaN(parsed)) return 1000;
-    if (parsed <= 0) return Infinity;
-    return parsed;
+function hasConfigKey(config: ArgumentConfig, key: ConfigKey): boolean {
+  return Object.prototype.hasOwnProperty.call(config, key);
+}
+
+function environmentValue(environment: NodeJS.ProcessEnv, key: keyof typeof environmentConfigNames): string | undefined {
+  const value = environment[environmentConfigNames[key]];
+  return typeof value === 'string' && value.length > 0 ? value : undefined;
+}
+
+function argumentOrEnvironmentValue(
+  argumentsConfig: ArgumentConfig,
+  environment: NodeJS.ProcessEnv,
+  key: keyof typeof environmentConfigNames,
+): string | null | undefined {
+  return hasConfigKey(argumentsConfig, key) ? argumentsConfig[key] : environmentValue(environment, key);
+}
+
+function nonEmptyString(value: string | null | undefined): string | undefined {
+  return typeof value === 'string' && value.length > 0 ? value : undefined;
+}
+
+function parseInteger(value: string | null | undefined, defaultValue: number): number {
+  if (!value) return defaultValue;
+  const parsed = Number(value);
+  return Number.isInteger(parsed) ? parsed : NaN;
+}
+
+function parseMaxChars(value: string | null | undefined): number {
+  if (typeof value !== 'string') return 1000;
+
+  if (value.toLowerCase() === 'none') return Infinity;
+  const parsed = Number(value);
+  if (!Number.isInteger(parsed)) return 1000;
+  return parsed <= 0 ? Infinity : parsed;
+}
+
+function resolveDisableSudo(argumentsConfig: ArgumentConfig, environment: NodeJS.ProcessEnv): boolean {
+  if (hasConfigKey(argumentsConfig, 'disableSudo')) return true;
+
+  const value = environment.SSH_MCP_DISABLE_SUDO;
+  if (value === undefined || value === '') return false;
+
+  switch (value.toLowerCase()) {
+    case '1':
+    case 'true':
+      return true;
+    case '0':
+    case 'false':
+      return false;
+    default:
+      throw new Error('Configuration error:\nInvalid SSH_MCP_DISABLE_SUDO; expected 1, true, 0, or false');
   }
-  return 1000;
-})();
+}
 
-function validateConfig(config: Record<string, string | null>) {
-  const errors = [];
-  if (!config.host) errors.push('Missing required --host');
-  if (!config.user) errors.push('Missing required --user');
-  if (config.port && isNaN(Number(config.port))) errors.push('Invalid --port');
+export function resolveRuntimeConfig(argumentsConfig: ArgumentConfig, environment: NodeJS.ProcessEnv): RuntimeConfig {
+  const authenticationFromArguments = hasConfigKey(argumentsConfig, 'password') || hasConfigKey(argumentsConfig, 'key');
+  const password = authenticationFromArguments
+    ? nonEmptyString(argumentsConfig.password)
+    : environmentValue(environment, 'password');
+  const key = authenticationFromArguments
+    ? nonEmptyString(argumentsConfig.key)
+    : environmentValue(environment, 'key');
+  const portValue = argumentOrEnvironmentValue(argumentsConfig, environment, 'port');
+  const timeoutValue = argumentOrEnvironmentValue(argumentsConfig, environment, 'timeout');
+
+  return {
+    host: nonEmptyString(argumentOrEnvironmentValue(argumentsConfig, environment, 'host')),
+    port: parseInteger(portValue, 22),
+    user: nonEmptyString(argumentOrEnvironmentValue(argumentsConfig, environment, 'user')),
+    password,
+    key,
+    suPassword: nonEmptyString(argumentOrEnvironmentValue(argumentsConfig, environment, 'suPassword')),
+    sudoPassword: nonEmptyString(argumentOrEnvironmentValue(argumentsConfig, environment, 'sudoPassword')),
+    timeout: parseInteger(timeoutValue, 60000),
+    maxChars: parseMaxChars(argumentOrEnvironmentValue(argumentsConfig, environment, 'maxChars')),
+    disableSudo: resolveDisableSudo(argumentsConfig, environment),
+  };
+}
+
+export function validateConfig(config: RuntimeConfig): void {
+  const errors: string[] = [];
+  if (!config.host) errors.push('Missing required --host or SSH_MCP_HOST');
+  if (!config.user) errors.push('Missing required --user or SSH_MCP_USER');
+  if (isNaN(config.port) || config.port < 1 || config.port > 65535) {
+    errors.push('Invalid --port or SSH_MCP_PORT');
+  }
+  if (isNaN(config.timeout) || config.timeout < 0) {
+    errors.push('Invalid --timeout or SSH_MCP_TIMEOUT');
+  }
   if (errors.length > 0) {
     throw new Error('Configuration error:\n' + errors.join('\n'));
   }
 }
 
+const isTestMode = process.env.SSH_MCP_TEST === '1';
+const isCliEnabled = process.env.SSH_MCP_DISABLE_MAIN !== '1';
+const runtimeConfig = (isCliEnabled || isTestMode)
+  ? resolveRuntimeConfig(parseArgv(), process.env)
+  : resolveRuntimeConfig({}, {});
+
 if (isCliEnabled) {
-  validateConfig(argvConfig);
+  validateConfig(runtimeConfig);
 }
 
 // Command sanitization and validation
@@ -82,27 +167,37 @@ export function sanitizeCommand(command: string): string {
   }
 
   // Length check
-  if (Number.isFinite(MAX_CHARS) && trimmedCommand.length > (MAX_CHARS as number)) {
+  if (Number.isFinite(runtimeConfig.maxChars) && trimmedCommand.length > runtimeConfig.maxChars) {
     throw new McpError(
       ErrorCode.InvalidParams,
-      `Command is too long (max ${MAX_CHARS} characters)`
+      `Command is too long (max ${runtimeConfig.maxChars} characters)`
     );
   }
 
   return trimmedCommand;
 }
 
-function sanitizePassword(password: string | undefined): string | undefined {
-  if (typeof password !== 'string') return undefined;
-  // minimal check, do not log or modify content
-  if (password.length === 0) return undefined;
-  return password;
-}
-
 // Escape command for use in shell contexts (like pkill)
 export function escapeCommandForShell(command: string): string {
   // Replace single quotes with escaped single quotes
   return command.replace(/'/g, "'\"'\"'");
+}
+
+export interface SudoExecution {
+  command: string;
+  stdin?: string;
+}
+
+export function createSudoExecution(command: string, sudoPassword?: string): SudoExecution {
+  const escapedCommand = command.replace(/'/g, "'\\''");
+  if (!sudoPassword) {
+    return { command: `sudo -n sh -c '${escapedCommand}'` };
+  }
+
+  return {
+    command: `sudo -p "" -S sh -c '${escapedCommand}'`,
+    stdin: `${sudoPassword}\n`,
+  };
 }
 
 // SSH Connection Manager to maintain persistent connection
@@ -121,9 +216,9 @@ export class SSHConnectionManager {
   private sshConfig: SSHConfig;
   private isConnecting = false;
   private connectionPromise: Promise<void> | null = null;
-  private suShell: any = null;  // Store the elevated shell session
+  private suShell: ClientChannel | null = null;
   private suPromise: Promise<void> | null = null;
-  private isElevated = false;  // Track if we're in su mode
+  private isElevated = false;
 
   constructor(config: SSHConfig) {
     this.sshConfig = config;
@@ -210,6 +305,14 @@ export class SSHConnectionManager {
     return this.sshConfig.suPassword;
   }
 
+  getSuShell(): ClientChannel | null {
+    return this.suShell;
+  }
+
+  isElevatedSession(): boolean {
+    return this.isElevated && this.suShell !== null;
+  }
+
   async setSuPassword(pwd?: string): Promise<void> {
     this.sshConfig.suPassword = pwd;
     if (pwd) {
@@ -228,7 +331,7 @@ export class SSHConnectionManager {
     }
   }
 
-  private async ensureElevated(): Promise<void> {
+  async ensureElevated(): Promise<void> {
     if (this.isElevated && this.suShell) return;
     if (!this.sshConfig.suPassword) return;
 
@@ -287,7 +390,7 @@ export class SSHConnectionManager {
             clearTimeout(timeoutId);
             cleanup();
             this.suPromise = null;
-            reject(new McpError(ErrorCode.InternalError, `su authentication failed: ${buffer}`));
+            reject(new McpError(ErrorCode.InternalError, 'su authentication failed'));
             return;
           }
         };
@@ -338,6 +441,35 @@ export class SSHConnectionManager {
 
 let connectionManager: SSHConnectionManager | null = null;
 
+async function createSshConfig(config: RuntimeConfig): Promise<SSHConfig> {
+  if (!config.host || !config.user) {
+    throw new McpError(ErrorCode.InvalidParams, 'Missing required host or username');
+  }
+
+  const sshConfig: SSHConfig = {
+    host: config.host,
+    port: config.port,
+    username: config.user,
+    suPassword: config.suPassword,
+    sudoPassword: config.sudoPassword,
+  };
+
+  if (config.password) {
+    sshConfig.password = config.password;
+  } else if (config.key) {
+    sshConfig.privateKey = await readFile(config.key, 'utf8');
+  }
+
+  return sshConfig;
+}
+
+async function getConnectionManager(): Promise<SSHConnectionManager> {
+  if (!connectionManager) {
+    connectionManager = new SSHConnectionManager(await createSshConfig(runtimeConfig));
+  }
+  return connectionManager;
+}
+
 const server = new McpServer({
   name: 'SSH MCP Server',
   version: '1.5.0',
@@ -359,56 +491,28 @@ server.tool(
     const sanitizedCommand = sanitizeCommand(command);
 
     try {
-      // Initialize connection manager if not already done
-      if (!connectionManager) {
-        if (!HOST || !USER) {
-          throw new McpError(ErrorCode.InvalidParams, 'Missing required host or username');
-        }
-        const sshConfig: SSHConfig = {
-          host: HOST,
-          port: PORT,
-          username: USER,
-        };
+      const manager = await getConnectionManager();
+      await manager.ensureConnected();
 
-        if (PASSWORD) {
-          sshConfig.password = PASSWORD;
-        } else if (KEY) {
-          const fs = await import('fs/promises');
-          sshConfig.privateKey = await fs.readFile(KEY, 'utf8');
-        }
-
-        if (SUPASSWORD !== null && SUPASSWORD !== undefined) {
-          sshConfig.suPassword = sanitizePassword(SUPASSWORD);
-        }
-        connectionManager = new SSHConnectionManager(sshConfig);
-      }
-
-      // Ensure connection is active (reconnect if needed)
-      await connectionManager.ensureConnected();
-
-      // If a suPassword was provided, explicitly wait for elevation before executing.
-      // This is critical: ensureElevated is idempotent and will return immediately if
-      // already elevated, so this ensures we have a su shell before we try to use it.
-      if ((connectionManager as any).getSuPassword && (connectionManager as any).getSuPassword()) {
+      if (manager.getSuPassword()) {
         try {
-          const elevationPromise = (connectionManager as any).ensureElevated();
-          // Add a short timeout for elevation to complete
           await Promise.race([
-            elevationPromise,
-            new Promise((_, reject) => setTimeout(() => reject(new Error('Elevation timeout')), 5000))
+            manager.ensureElevated(),
+            (async () => {
+              await new Promise(resolve => setTimeout(resolve, 5000));
+              throw new Error('Elevation timeout');
+            })()
           ]);
-        } catch (err) {
-          // Log but don't fail; fall back to non-elevated execution if elevation times out
+        } catch {
+          // Fall back to the non-elevated connection if elevation fails.
         }
       }
 
-      // Append description as comment if provided
       const commandWithDescription = description
         ? `${sanitizedCommand} # ${description.replace(/#/g, '\\#')}`
         : sanitizedCommand;
 
-      const result = await execSshCommandWithConnection(connectionManager, commandWithDescription);
-      return result;
+      return await execSshCommandWithConnection(manager, commandWithDescription);
     } catch (err: any) {
       // Wrap unexpected errors
       if (err instanceof McpError) throw err;
@@ -418,7 +522,7 @@ server.tool(
 );
 
 // Expose sudo-exec tool unless explicitly disabled
-if (!DISABLE_SUDO) {
+if (!runtimeConfig.disableSudo) {
   server.tool(
     "sudo-exec",
     "Execute a shell command on the remote SSH server using sudo. Will use sudo password if provided, otherwise assumes passwordless sudo.",
@@ -430,64 +534,19 @@ if (!DISABLE_SUDO) {
       const sanitizedCommand = sanitizeCommand(command);
 
       try {
-        if (!connectionManager) {
-          if (!HOST || !USER) {
-            throw new McpError(ErrorCode.InvalidParams, 'Missing required host or username');
-          }
+        const manager = await getConnectionManager();
+        await manager.ensureConnected();
 
-          const sshConfig: SSHConfig = {
-            host: HOST,
-            port: PORT || 22,
-            username: USER,
-          };
-          if (PASSWORD) {
-            sshConfig.password = PASSWORD;
-          } else if (KEY) {
-            const fs = await import('fs/promises');
-            sshConfig.privateKey = await fs.readFile(KEY, 'utf8');
-          }
-          if (SUPASSWORD !== null && SUPASSWORD !== undefined) {
-            sshConfig.suPassword = sanitizePassword(SUPASSWORD);
-          }
-          if (SUDOPASSWORD !== null && SUDOPASSWORD !== undefined) {
-            sshConfig.sudoPassword = sanitizePassword(SUDOPASSWORD);
-          }
-          connectionManager = new SSHConnectionManager(sshConfig);
-        }
-
-        await connectionManager.ensureConnected();
-
-        // If suPassword or sudoPassword were provided on this call but the
-        // existing connection manager was created earlier without them,
-        // update the manager's values so the subsequent sudo-exec call uses
-        // the latest passwords.
-        if (SUPASSWORD !== null && SUPASSWORD !== undefined) {
-          await connectionManager.setSuPassword(sanitizePassword(SUPASSWORD));
-        }
-        if (SUDOPASSWORD !== null && SUDOPASSWORD !== undefined) {
-          // update sudoPassword on the manager instance
-          (connectionManager as any).sshConfig = { ...(connectionManager as any).sshConfig, sudoPassword: sanitizePassword(SUDOPASSWORD) };
-        }
-
-        let wrapped: string;
-        const sudoPassword = connectionManager.getSudoPassword();
-
-        // Append description as comment if provided
         const commandWithDescription = description
           ? `${sanitizedCommand} # ${description.replace(/#/g, '\\#')}`
           : sanitizedCommand;
 
-        if (!sudoPassword) {
-          // No password provided, use -n to fail if sudo requires a password
-          wrapped = `sudo -n sh -c '${commandWithDescription.replace(/'/g, "'\\''")}'`;
-        } else {
-          // Password provided — pipe it into sudo using printf. This avoids complex
-          // PTY/stdin handling on the SSH channel and is simpler and more reliable.
-          const pwdEscaped = sudoPassword.replace(/'/g, "'\\''");
-          wrapped = `printf '%s\\n' '${pwdEscaped}' | sudo -p "" -S sh -c '${commandWithDescription.replace(/'/g, "'\\''")}'`;
+        if (manager.isElevatedSession()) {
+          return await execSshCommandWithConnection(manager, commandWithDescription);
         }
 
-        return await execSshCommandWithConnection(connectionManager, wrapped);
+        const execution = createSudoExecution(commandWithDescription, manager.getSudoPassword());
+        return await execSshCommandWithConnection(manager, execution.command, execution.stdin);
       } catch (err: any) {
         if (err instanceof McpError) throw err;
         throw new McpError(ErrorCode.InternalError, `Unexpected error: ${err?.message || err}`);
@@ -503,15 +562,15 @@ export async function execSshCommandWithConnection(manager: SSHConnectionManager
     let isResolved = false;
 
     const conn = manager.getConnection();
-    const shell = (manager as any).suShell;  // Use su shell if available
+    const shell = manager.getSuShell();
 
     // Set up timeout
     timeoutId = setTimeout(() => {
       if (!isResolved) {
         isResolved = true;
-        reject(new McpError(ErrorCode.InternalError, `Command execution timed out after ${DEFAULT_TIMEOUT}ms`));
+        reject(new McpError(ErrorCode.InternalError, `Command execution timed out after ${runtimeConfig.timeout}ms`));
       }
-    }, DEFAULT_TIMEOUT);
+    }, runtimeConfig.timeout);
 
     // If we have an active su shell, use it directly (commands run as root in session)
     if (shell) {
@@ -582,7 +641,7 @@ export async function execSshCommandWithConnection(manager: SSHConnectionManager
         stderr += data.toString();
       });
 
-      stream.on('close', (code: number, signal: string) => {
+      stream.on('close', (code: number) => {
         if (!isResolved) {
           isResolved = true;
           clearTimeout(timeoutId);
@@ -619,7 +678,8 @@ export async function execSshCommand(sshConfig: any, command: string, stdin?: st
           conn.end();
         }, 5000); // 5 second timeout for abort command
 
-        conn.exec('timeout 3s pkill -f \'' + escapeCommandForShell(command) + '\' 2>/dev/null || true', (err: Error | undefined, abortStream: ClientChannel | undefined) => {
+        conn.exec('timeout 3s pkill -f \'' + escapeCommandForShell(command) + '\' 2>/dev/null || true', (connectionError: Error | undefined, abortStream: ClientChannel | undefined) => {
+          void connectionError;
           if (abortStream) {
             abortStream.on('close', () => {
               clearTimeout(abortTimeout);
@@ -630,9 +690,9 @@ export async function execSshCommand(sshConfig: any, command: string, stdin?: st
             conn.end();
           }
         });
-        reject(new McpError(ErrorCode.InternalError, `Command execution timed out after ${DEFAULT_TIMEOUT}ms`));
+        reject(new McpError(ErrorCode.InternalError, `Command execution timed out after ${runtimeConfig.timeout}ms`));
       }
-    }, DEFAULT_TIMEOUT);
+    }, runtimeConfig.timeout);
 
     conn.on('ready', () => {
       conn.exec(command, (err: Error | undefined, stream: ClientChannel) => {
@@ -656,7 +716,7 @@ export async function execSshCommand(sshConfig: any, command: string, stdin?: st
         try { stream.end(); } catch (e) { /* ignore */ }
         let stdout = '';
         let stderr = '';
-        stream.on('close', (code: number, signal: string) => {
+        stream.on('close', (code: number) => {
           if (!isResolved) {
             isResolved = true;
             clearTimeout(timeoutId);
@@ -734,5 +794,3 @@ else if (isCliEnabled) {
     process.exit(1);
   });
 }
-
-export { parseArgv, validateConfig };

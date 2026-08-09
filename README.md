@@ -36,8 +36,8 @@
 - Execute shell commands on remote Linux and Windows systems
 - Secure authentication via password or SSH key
 - Built with TypeScript and the official MCP SDK
-- **Configurable timeout protection** with automatic process abortion
-- **Graceful timeout handling** - attempts to kill hanging processes before closing connections
+- **Configurable command timeouts** for SSH operations
+- Persistent connections return a timeout error when the limit is reached
 
 ### Tools
 
@@ -45,25 +45,18 @@
   - **Parameters:**
     - `command` (required): Shell command to execute on the remote SSH server
     - `description` (optional): Optional description of what this command will do (appended as a comment)
-  - **Timeout Configuration:**
 
 - `sudo-exec`: Execute a shell command with sudo elevation
   - **Parameters:**
     - `command` (required): Shell command to execute as root using sudo
     - `description` (optional): Optional description of what this command will do (appended as a comment)
   - **Notes:**
-    - Requires `--sudoPassword` to be set for password-protected sudo
-    - Can be disabled by passing the `--disableSudo` flag at startup if sudo access is not needed or not available
-    - For persistent root access, consider using `--suPassword` instead which establishes a root shell
-    - Tool will not be available at all if server is started with `--disableSudo`
-  - **Timeout Configuration:**
-    - Timeout is configured via command line argument `--timeout` (in milliseconds)
-    - Default timeout: 60000ms (1 minute)
-    - When a command times out, the server automatically attempts to abort the running process before closing the connection
-  - **Max Command Length Configuration:**
-    - Max command characters are configured via `--maxChars`
-    - Default: `1000`
-    - No-limit mode: set `--maxChars=none` or any `<= 0` value (e.g. `--maxChars=0`)
+    - Requires `sudoPassword` configuration for password-protected sudo
+    - Can be disabled with `--disableSudo` or `SSH_MCP_DISABLE_SUDO=true`
+    - For persistent root access, configure `suPassword` instead to establish a root shell
+    - The tool is not registered when sudo support is disabled
+
+Both tools use the startup timeout and maximum command length documented in [Client Setup](#client-setup). A timeout stops waiting for command output and returns an error. Commands running through a persistent connection may continue remotely and must be stopped separately.
 
 ## Installation
 
@@ -81,40 +74,55 @@
 
 You can configure your IDE or LLM like Cursor, Windsurf, Claude Desktop to use this MCP Server.
 
-**Required Parameters:**
-- `host`: Hostname or IP of the Linux or Windows server
-- `user`: SSH username
+Startup configuration can be provided through command-line arguments or environment variables.
 
-**Optional Parameters:**
-- `port`: SSH port (default: 22)
-- `password`: SSH password (or use `key` for key-based auth)
-- `key`: Path to private SSH key
-- `sudoPassword`: Password for sudo elevation (when executing commands with sudo)
-- `suPassword`: Password for su elevation (when you need a persistent root shell)
-- `timeout`: Command execution timeout in milliseconds (default: 60000ms = 1 minute)
-- `maxChars`: Maximum allowed characters for the `command` input (default: 1000). Use `none` or `0` to disable the limit.
-- `disableSudo`: Flag to disable the `sudo-exec` tool completely. Useful when sudo access is not needed or not available.
+| Setting | CLI argument | Environment variable | Default |
+| --- | --- | --- | --- |
+| Host | `--host` | `SSH_MCP_HOST` | Required |
+| User | `--user` | `SSH_MCP_USER` | Required |
+| Port | `--port` | `SSH_MCP_PORT` | `22` |
+| Password | `--password` | `SSH_MCP_PASSWORD` | None |
+| Private key path | `--key` | `SSH_MCP_KEY` | None |
+| su password | `--suPassword` | `SSH_MCP_SU_PASSWORD` | None |
+| sudo password | `--sudoPassword` | `SSH_MCP_SUDO_PASSWORD` | None |
+| Command timeout | `--timeout` | `SSH_MCP_TIMEOUT` | `60000` |
+| Maximum command length | `--maxChars` | `SSH_MCP_MAX_CHARS` | `1000` |
+| Disable `sudo-exec` | `--disableSudo` | `SSH_MCP_DISABLE_SUDO` | `false` |
 
+Configuration is read once when the server starts. Explicit CLI settings take precedence over the corresponding environment variables. Password and private key form one authentication group: specifying either one on the CLI prevents inherited environment authentication from being mixed into that selection. Empty environment values are ignored. `SSH_MCP_DISABLE_SUDO` accepts `1`, `true`, `0`, or `false`.
 
-```commandline
+Prefer environment injection for passwords. Password arguments can be exposed through process listings and shell history. Environment variables reduce that exposure, but they are not a secret store and remain plaintext if written directly into an MCP client configuration file.
+
+The following configuration inherits `SSH_MCP_HOST`, `SSH_MCP_USER`, and the selected authentication variables from the environment of the MCP client process:
+
+```json
 {
-    "mcpServers": {
-        "ssh-mcp": {
-            "command": "npx",
-            "args": [
-                "ssh-mcp",
-                "-y",
-                "--",
-                "--host=1.2.3.4",
-                "--port=22",
-                "--user=root",
-                "--password=pass",
-                "--key=path/to/key",
-                "--timeout=30000",
-                "--maxChars=none"
-            ]
-        }
+  "mcpServers": {
+    "ssh-mcp": {
+      "command": "npx",
+      "args": ["-y", "ssh-mcp"]
     }
+  }
+}
+```
+
+Key-based configuration can also remain explicit without placing a password in process arguments:
+
+```json
+{
+  "mcpServers": {
+    "ssh-mcp": {
+      "command": "npx",
+      "args": [
+        "-y",
+        "ssh-mcp",
+        "--",
+        "--host=example.com",
+        "--user=automation",
+        "--key=/path/to/private/key"
+      ]
+    }
+  }
 }
 ```
 
@@ -122,33 +130,27 @@ You can configure your IDE or LLM like Cursor, Windsurf, Claude Desktop to use t
 
 You can add this MCP server to Claude Code using the `claude mcp add` command. This is the recommended method for Claude Code.
 
-**Basic Installation:**
+**Environment-based Installation:**
+
+Launch Claude Code with the required `SSH_MCP_*` variables in its environment, then register the server without credential arguments:
 
 ```bash
-claude mcp add --transport stdio ssh-mcp -- npx -y ssh-mcp -- --host=YOUR_HOST --user=YOUR_USER --password=YOUR_PASSWORD
-```
-
-**Installation Examples:**
-
-**With Password Authentication:**
-```bash
-claude mcp add --transport stdio ssh-mcp -- npx -y ssh-mcp -- --host=192.168.1.100 --port=22 --user=admin --password=your_password
+claude mcp add --transport stdio ssh-mcp -- npx -y ssh-mcp
 ```
 
 **With SSH Key Authentication:**
+
 ```bash
 claude mcp add --transport stdio ssh-mcp -- npx -y ssh-mcp -- --host=example.com --user=root --key=/path/to/private/key
 ```
 
 **With Custom Timeout and No Character Limit:**
+
 ```bash
-claude mcp add --transport stdio ssh-mcp -- npx -y ssh-mcp -- --host=192.168.1.100 --user=admin --password=your_password --timeout=120000 --maxChars=none
+claude mcp add --transport stdio ssh-mcp -- npx -y ssh-mcp -- --host=example.com --user=root --key=/path/to/private/key --timeout=120000 --maxChars=none
 ```
 
-**With Sudo and Su Support:**
-```bash
-claude mcp add --transport stdio ssh-mcp -- npx -y ssh-mcp -- --host=192.168.1.100 --user=admin --password=your_password --sudoPassword=sudo_pass --suPassword=root_pass
-```
+For password, sudo, or su authentication, prefer `SSH_MCP_PASSWORD`, `SSH_MCP_SUDO_PASSWORD`, and `SSH_MCP_SU_PASSWORD` instead of command-line values.
 
 **Installation Scopes:**
 
@@ -156,17 +158,17 @@ You can specify the scope when adding the server:
 
 - **Local scope** (default): For personal use in the current project
   ```bash
-  claude mcp add --transport stdio ssh-mcp --scope local -- npx -y ssh-mcp -- --host=YOUR_HOST --user=YOUR_USER --password=YOUR_PASSWORD
+  claude mcp add --transport stdio ssh-mcp --scope local -- npx -y ssh-mcp
   ```
 
-- **Project scope**: Share with your team via `.mcp.json` file
+- **Project scope**: Share the server definition with your team. Do not place credentials in the shared `.mcp.json` file.
   ```bash
-  claude mcp add --transport stdio ssh-mcp --scope project -- npx -y ssh-mcp -- --host=YOUR_HOST --user=YOUR_USER --password=YOUR_PASSWORD
+  claude mcp add --transport stdio ssh-mcp --scope project -- npx -y ssh-mcp
   ```
 
 - **User scope**: Available across all your projects
   ```bash
-  claude mcp add --transport stdio ssh-mcp --scope user -- npx -y ssh-mcp -- --host=YOUR_HOST --user=YOUR_USER --password=YOUR_PASSWORD
+  claude mcp add --transport stdio ssh-mcp --scope user -- npx -y ssh-mcp
   ```
 
 

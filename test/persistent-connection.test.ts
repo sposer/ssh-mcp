@@ -1,3 +1,4 @@
+import { EventEmitter } from 'events';
 import { describe, it, expect, beforeEach, afterEach, vi } from 'vitest';
 import { SSHConnectionManager, execSshCommandWithConnection } from '../src/index';
 import { Client as SSHClient } from 'ssh2';
@@ -32,6 +33,38 @@ describe('SSHConnectionManager', () => {
 
     it('should handle close when not connected', () => {
       expect(() => manager.close()).not.toThrow();
+    });
+
+    it('does not expose su session output when authentication fails', async () => {
+      const stream = new EventEmitter() as EventEmitter & {
+        write: ReturnType<typeof vi.fn>;
+        end: ReturnType<typeof vi.fn>;
+      };
+      stream.write = vi.fn();
+      stream.end = vi.fn();
+      const connection = {
+        shell: vi.fn((options: unknown, callback: (error: undefined, channel: typeof stream) => void) => {
+          void options;
+          callback(undefined, stream);
+        }),
+        end: vi.fn(),
+      };
+      manager = new SSHConnectionManager({
+        host: '127.0.0.1',
+        port: 22,
+        username: 'test',
+        suPassword: 'synthetic-secret',
+      });
+      (manager as any).conn = connection;
+
+      const failure = manager.ensureElevated().catch(error => error);
+      stream.emit('data', Buffer.from('Password: '));
+      stream.emit('data', Buffer.from('synthetic-secret\nauthentication failure'));
+      const error = await failure;
+
+      expect(stream.write).toHaveBeenCalledWith('synthetic-secret\n');
+      expect(error.message).toContain('su authentication failed');
+      expect(error.message).not.toContain('synthetic-secret');
     });
   });
 
