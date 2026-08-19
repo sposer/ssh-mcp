@@ -76,6 +76,42 @@ describe('SSHConnectionManager', () => {
       expect(error.message).toContain('su authentication failed');
       expect(error.message).not.toContain('synthetic-secret');
     });
+
+    it('serializes su commands until the configured prompt arrives', async () => {
+      const writes: string[] = [];
+      const prompt = '__SSH_MCP_TEST_PROMPT__';
+      const stream = new EventEmitter() as EventEmitter & {
+        write: ReturnType<typeof mock>;
+        end: ReturnType<typeof mock>;
+      };
+      stream.write = mock((data: string) => {
+        writes.push(data.trim());
+      });
+      stream.end = mock();
+      (manager as any).conn = { end: mock() };
+      (manager as any).suShell = stream;
+      (manager as any).suPrompt = prompt;
+      (manager as any).isElevated = true;
+
+      const first = execSshCommandWithConnection(manager, 'echo first');
+      const second = execSshCommandWithConnection(manager, 'echo second');
+
+      await Promise.resolve();
+      expect(writes).toEqual(['echo first']);
+
+      stream.emit('data', Buffer.from('first # partial'));
+      await Promise.resolve();
+      expect(writes).toEqual(['echo first']);
+
+      stream.emit('data', Buffer.from(`\n${prompt}`));
+      await new Promise(resolve => setTimeout(resolve, 0));
+      expect(writes).toEqual(['echo first', 'echo second']);
+
+      stream.emit('data', Buffer.from(`second\n${prompt}`));
+      const [firstResult, secondResult] = await Promise.all([first, second]);
+      expect((firstResult.content[0] as any).text).toContain('first # partial');
+      expect((secondResult.content[0] as any).text).toContain('second');
+    });
   });
 
   describe('Integration Tests (with live SSH server)', () => {
