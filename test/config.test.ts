@@ -1,13 +1,13 @@
 import { spawn } from 'child_process';
 import { join } from 'path';
-import { describe, expect, it } from 'vitest';
+import { describe, expect, it } from 'bun:test';
 import {
   createSudoExecution,
   resolveRuntimeConfig,
   validateConfig,
 } from '../src/index';
 
-const testServerPath = join(process.cwd(), 'build', 'index.js');
+const testServerPath = join(process.cwd(), 'src', 'index.ts');
 const configEnvironmentNames = [
   'SSH_MCP_HOST',
   'SSH_MCP_PORT',
@@ -35,7 +35,7 @@ function callServerWithConfiguration(
   serverArguments: string[] = [],
 ): Promise<any> {
   return new Promise((resolve, reject) => {
-    const child = spawn('node', [testServerPath, ...serverArguments], {
+    const child = spawn(process.execPath, [testServerPath, ...serverArguments], {
       stdio: ['pipe', 'pipe', 'pipe'],
       env: createChildEnvironment(environment),
     });

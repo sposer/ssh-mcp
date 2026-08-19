@@ -2,7 +2,6 @@
 
 [![NPM Version](https://img.shields.io/npm/v/ssh-mcp)](https://www.npmjs.com/package/ssh-mcp)
 [![Downloads](https://img.shields.io/npm/dm/ssh-mcp)](https://www.npmjs.com/package/ssh-mcp)
-[![Node Version](https://img.shields.io/node/v/ssh-mcp)](https://nodejs.org/)
 [![License](https://img.shields.io/github/license/tufantunc/ssh-mcp)](./LICENSE)
 [![GitHub Stars](https://img.shields.io/github/stars/tufantunc/ssh-mcp?style=social)](https://github.com/tufantunc/ssh-mcp/stargazers)
 [![GitHub Forks](https://img.shields.io/github/forks/tufantunc/ssh-mcp?style=social)](https://github.com/tufantunc/ssh-mcp/forks)
@@ -35,7 +34,7 @@
 - MCP-compliant server exposing SSH capabilities
 - Execute shell commands on remote Linux and Windows systems
 - Secure authentication via password or SSH key
-- Built with TypeScript and the official MCP SDK
+- Built and executed with Bun, TypeScript, and the official MCP SDK
 - **Configurable command timeouts** for SSH operations
 - Persistent connections return a timeout error when the limit is reached
 
@@ -56,9 +55,11 @@
     - For persistent root access, configure `suPassword` instead to establish a root shell
     - The tool is not registered when sudo support is disabled
 
-Both tools use the startup timeout and maximum command length documented in [Client Setup](#client-setup). A timeout stops waiting for command output and returns an error. Commands running through a persistent connection may continue remotely and must be stopped separately.
+Both tools use the startup timeout and maximum command length documented in [Client Setup](#client-setup). Set `--maxChars=none`, `--maxChars=0`, or `SSH_MCP_MAX_CHARS=none` to remove the default 1000-character command limit. A timeout stops waiting for command output and returns an error. Commands running through a persistent connection may continue remotely and must be stopped separately.
 
 ## Installation
+
+Bun 1.3 or newer is required for dependency management and execution.
 
 1. **Clone the repository:**
    ```bash
@@ -67,7 +68,11 @@ Both tools use the startup timeout and maximum command length documented in [Cli
    ```
 2. **Install dependencies:**
    ```bash
-   npm install
+   bun install
+   ```
+3. **Run the server:**
+   ```bash
+   bun run start -- --host=example.com --user=automation --key=/path/to/private/key
    ```
 
 ## Client Setup
@@ -99,8 +104,8 @@ The following configuration inherits `SSH_MCP_HOST`, `SSH_MCP_USER`, and the sel
 {
   "mcpServers": {
     "ssh-mcp": {
-      "command": "npx",
-      "args": ["-y", "ssh-mcp"]
+      "command": "bunx",
+      "args": ["--bun", "ssh-mcp"]
     }
   }
 }
@@ -112,11 +117,10 @@ Key-based configuration can also remain explicit without placing a password in p
 {
   "mcpServers": {
     "ssh-mcp": {
-      "command": "npx",
+      "command": "bunx",
       "args": [
-        "-y",
+        "--bun",
         "ssh-mcp",
-        "--",
         "--host=example.com",
         "--user=automation",
         "--key=/path/to/private/key"
@@ -135,19 +139,19 @@ You can add this MCP server to Claude Code using the `claude mcp add` command. T
 Launch Claude Code with the required `SSH_MCP_*` variables in its environment, then register the server without credential arguments:
 
 ```bash
-claude mcp add --transport stdio ssh-mcp -- npx -y ssh-mcp
+claude mcp add --transport stdio ssh-mcp -- bunx --bun ssh-mcp
 ```
 
 **With SSH Key Authentication:**
 
 ```bash
-claude mcp add --transport stdio ssh-mcp -- npx -y ssh-mcp -- --host=example.com --user=root --key=/path/to/private/key
+claude mcp add --transport stdio ssh-mcp -- bunx --bun ssh-mcp --host=example.com --user=root --key=/path/to/private/key
 ```
 
 **With Custom Timeout and No Character Limit:**
 
 ```bash
-claude mcp add --transport stdio ssh-mcp -- npx -y ssh-mcp -- --host=example.com --user=root --key=/path/to/private/key --timeout=120000 --maxChars=none
+claude mcp add --transport stdio ssh-mcp -- bunx --bun ssh-mcp --host=example.com --user=root --key=/path/to/private/key --timeout=120000 --maxChars=none
 ```
 
 For password, sudo, or su authentication, prefer `SSH_MCP_PASSWORD`, `SSH_MCP_SUDO_PASSWORD`, and `SSH_MCP_SU_PASSWORD` instead of command-line values.
@@ -158,17 +162,17 @@ You can specify the scope when adding the server:
 
 - **Local scope** (default): For personal use in the current project
   ```bash
-  claude mcp add --transport stdio ssh-mcp --scope local -- npx -y ssh-mcp
+  claude mcp add --transport stdio ssh-mcp --scope local -- bunx --bun ssh-mcp
   ```
 
 - **Project scope**: Share the server definition with your team. Do not place credentials in the shared `.mcp.json` file.
   ```bash
-  claude mcp add --transport stdio ssh-mcp --scope project -- npx -y ssh-mcp
+  claude mcp add --transport stdio ssh-mcp --scope project -- bunx --bun ssh-mcp
   ```
 
 - **User scope**: Available across all your projects
   ```bash
-  claude mcp add --transport stdio ssh-mcp --scope user -- npx -y ssh-mcp
+  claude mcp add --transport stdio ssh-mcp --scope user -- bunx --bun ssh-mcp
   ```
 
 
@@ -183,10 +187,18 @@ For more information about MCP in Claude Code, see the [official documentation](
 
 ## Testing
 
-You can use the [MCP Inspector](https://modelcontextprotocol.io/docs/tools/inspector) for visual debugging of this MCP Server.
+Run the Bun-native checks:
 
 ```sh
-npm run inspect
+bun run typecheck
+bun run build
+bun test
+```
+
+You can use the [MCP Inspector](https://modelcontextprotocol.io/docs/tools/inspector) for visual debugging of this MCP Server:
+
+```sh
+bun run inspect
 ```
 
 ## Disclaimer

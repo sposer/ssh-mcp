@@ -1,5 +1,5 @@
 import { EventEmitter } from 'events';
-import { describe, it, expect, beforeEach, afterEach, vi } from 'vitest';
+import { describe, it, expect, beforeEach, afterEach, mock } from 'bun:test';
 import { SSHConnectionManager, execSshCommandWithConnection } from '../src/index';
 import { Client as SSHClient } from 'ssh2';
 
@@ -7,6 +7,16 @@ const host = process.env.SSH_HOST || '127.0.0.1';
 const port = Number(process.env.SSH_PORT || 2222);
 const username = process.env.SSH_USER || 'test';
 const password = process.env.SSH_PASSWORD || 'secret';
+
+async function captureRejection(promise: Promise<unknown>): Promise<Error> {
+  try {
+    await promise;
+  } catch (error) {
+    expect(error).toBeInstanceOf(Error);
+    return error as Error;
+  }
+  throw new Error('Expected promise to reject');
+}
 
 describe('SSHConnectionManager', () => {
   describe('Unit Tests (without live SSH)', () => {
@@ -37,17 +47,17 @@ describe('SSHConnectionManager', () => {
 
     it('does not expose su session output when authentication fails', async () => {
       const stream = new EventEmitter() as EventEmitter & {
-        write: ReturnType<typeof vi.fn>;
-        end: ReturnType<typeof vi.fn>;
+        write: ReturnType<typeof mock>;
+        end: ReturnType<typeof mock>;
       };
-      stream.write = vi.fn();
-      stream.end = vi.fn();
+      stream.write = mock();
+      stream.end = mock();
       const connection = {
-        shell: vi.fn((options: unknown, callback: (error: undefined, channel: typeof stream) => void) => {
+        shell: mock((options: unknown, callback: (error: undefined, channel: typeof stream) => void) => {
           void options;
           callback(undefined, stream);
         }),
-        end: vi.fn(),
+        end: mock(),
       };
       manager = new SSHConnectionManager({
         host: '127.0.0.1',
@@ -177,9 +187,10 @@ describe('SSHConnectionManager', () => {
       await manager.connect();
       
       // This command writes to stderr
-      await expect(
+      const error = await captureRejection(
         execSshCommandWithConnection(manager, 'echo "error" >&2 && exit 1')
-      ).rejects.toThrow();
+      );
+      expect(error.message).toContain('error');
     }, 30000);
 
     it('should close connection properly', async () => {
@@ -358,7 +369,7 @@ describe('SSHConnectionManager', () => {
       });
       
       try {
-        await expect(invalidManager.connect()).rejects.toThrow();
+        await captureRejection(invalidManager.connect());
       } finally {
         invalidManager.close();
       }
@@ -374,7 +385,7 @@ describe('SSHConnectionManager', () => {
       });
       
       try {
-        await expect(timeoutManager.connect()).rejects.toThrow();
+        await captureRejection(timeoutManager.connect());
       } finally {
         timeoutManager.close();
       }
@@ -387,9 +398,9 @@ describe('SSHConnectionManager', () => {
         await manager.connect();
         
         // Execute invalid command
-        await expect(
+        await captureRejection(
           execSshCommandWithConnection(manager, 'this-command-does-not-exist-12345')
-        ).rejects.toThrow();
+        );
         
         // Connection should still be alive for next command
         expect(manager.isConnected()).toBe(true);

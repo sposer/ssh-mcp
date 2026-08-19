@@ -1,222 +1,125 @@
-import { describe, it, expect } from 'vitest';
+import { describe, expect, it } from 'bun:test';
 import { spawn } from 'child_process';
 import { join } from 'path';
 
+const testServerPath = join(process.cwd(), 'src', 'index.ts');
+const RESPONSE_TIMEOUT = 10000;
+
+function callExec(command: string, maxChars?: string): Promise<any> {
+  return new Promise((resolve, reject) => {
+    const serverArguments = [
+      testServerPath,
+      '--host=127.0.0.1',
+      '--port=1',
+      '--user=test',
+      '--password=secret',
+      '--timeout=100',
+    ];
+    if (maxChars !== undefined) {
+      serverArguments.push(`--maxChars=${maxChars}`);
+    }
+
+    const child = spawn(process.execPath, serverArguments, {
+      stdio: ['pipe', 'pipe', 'pipe'],
+      env: { ...process.env, SSH_MCP_TEST: '1' },
+    });
+    let stdout = '';
+    let stderr = '';
+    let settled = false;
+    const timeout = setTimeout(() => {
+      child.kill();
+      reject(new Error(`Server response timeout: ${stderr}`));
+    }, RESPONSE_TIMEOUT);
+
+    const finish = (result: any) => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timeout);
+      child.kill();
+      resolve(result);
+    };
+
+    child.stdout.on('data', data => {
+      stdout += data.toString();
+      const lines = stdout.split('\n');
+      stdout = lines.pop() || '';
+      for (const line of lines) {
+        try {
+          const message = JSON.parse(line);
+          if (message.id === 0) {
+            child.stdin.write(JSON.stringify({
+              jsonrpc: '2.0',
+              id: 1,
+              method: 'tools/call',
+              params: { name: 'exec', arguments: { command } },
+            }) + '\n');
+          } else if (message.id === 1) {
+            finish(message);
+          }
+        } catch {
+          // Ignore non-JSON output from the child process.
+        }
+      }
+    });
+    child.stderr.on('data', data => {
+      stderr += data.toString();
+    });
+    child.on('error', error => {
+      clearTimeout(timeout);
+      reject(error);
+    });
+    child.on('exit', code => {
+      if (!settled && code && code !== 0) {
+        clearTimeout(timeout);
+        reject(new Error(`Server exited with code ${code}: ${stderr}`));
+      }
+    });
+
+    child.stdin.write(JSON.stringify({
+      jsonrpc: '2.0',
+      id: 0,
+      method: 'initialize',
+      params: {
+        capabilities: {},
+        clientInfo: { name: 'max-chars-test', version: '1' },
+        protocolVersion: '0.1.0',
+      },
+    }) + '\n');
+  });
+}
+
+function responseText(response: any): string {
+  return response.result?.content?.[0]?.text ?? response.error?.message ?? '';
+}
+
 describe('maxChars CLI configuration', () => {
-  const testServerPath = join(process.cwd(), 'build', 'index.js');
-  
-  describe('default behavior (1000 chars)', () => {
-    it('should reject commands over 1000 characters by default', () => {
-      const longCommand = 'echo ' + 'x'.repeat(1000);
-      const args = [
-        '--host=127.0.0.1',
-        '--user=test',
-        '--password=secret',
-        '--timeout=5000'
-      ];
-      
-      const child = spawn('node', [testServerPath, ...args], {
-        stdio: ['pipe', 'pipe', 'pipe']
-      });
-      
-      // Send a tool call with a long command
-      const toolCall = {
-        jsonrpc: '2.0',
-        id: 1,
-        method: 'tools/call',
-        params: {
-          name: 'exec',
-          arguments: {
-            command: longCommand
-          }
-        }
-      };
-      
-      child.stdin.write(JSON.stringify(toolCall) + '\n');
-      
-      let output = '';
-      child.stdout.on('data', (data) => {
-        output += data.toString();
-      });
-      
-      child.on('close', () => {
-        const response = JSON.parse(output);
-        expect(response.error.message).toContain('Command is too long (max 1000 characters)');
-      });
-      
-      child.stdin.end();
-    });
+  it('rejects commands over the default 1000-character limit', async () => {
+    const response = await callExec('echo ' + 'x'.repeat(1000));
+
+    expect(responseText(response)).toContain('Command is too long (max 1000 characters)');
   });
 
-  describe('custom maxChars limit', () => {
-    it('should respect custom positive limit', () => {
-      const longCommand = 'echo ' + 'x'.repeat(50);
-      const args = [
-        '--host=127.0.0.1',
-        '--user=test',
-        '--password=secret',
-        '--timeout=5000',
-        '--maxChars=50'
-      ];
-      
-      const child = spawn('node', [testServerPath, ...args], {
-        stdio: ['pipe', 'pipe', 'pipe']
-      });
-      
-      const toolCall = {
-        jsonrpc: '2.0',
-        id: 1,
-        method: 'tools/call',
-        params: {
-          name: 'exec',
-          arguments: {
-            command: longCommand
-          }
-        }
-      };
-      
-      child.stdin.write(JSON.stringify(toolCall) + '\n');
-      
-      let output = '';
-      child.stdout.on('data', (data) => {
-        output += data.toString();
-      });
-      
-      child.on('close', () => {
-        const response = JSON.parse(output);
-        expect(response.error.message).toContain('Command is too long (max 50 characters)');
-      });
-      
-      child.stdin.end();
-    });
+  it('respects a custom positive limit', async () => {
+    const response = await callExec('echo ' + 'x'.repeat(50), '50');
+
+    expect(responseText(response)).toContain('Command is too long (max 50 characters)');
   });
 
-  describe('no-limit mode', () => {
-    it('should allow unlimited characters with maxChars=none', () => {
-      const veryLongCommand = 'echo ' + 'x'.repeat(10000);
-      const args = [
-        '--host=127.0.0.1',
-        '--user=test',
-        '--password=secret',
-        '--timeout=5000',
-        '--maxChars=none'
-      ];
-      
-      const child = spawn('node', [testServerPath, ...args], {
-        stdio: ['pipe', 'pipe', 'pipe']
-      });
-      
-      const toolCall = {
-        jsonrpc: '2.0',
-        id: 1,
-        method: 'tools/call',
-        params: {
-          name: 'exec',
-          arguments: {
-            command: veryLongCommand
-          }
-        }
-      };
-      
-      child.stdin.write(JSON.stringify(toolCall) + '\n');
-      
-      let output = '';
-      child.stdout.on('data', (data) => {
-        output += data.toString();
-      });
-      
-      child.on('close', () => {
-        const response = JSON.parse(output);
-        // Should not have a length error - might have SSH connection error instead
-        expect(response.error.message).not.toContain('Command is too long');
-      });
-      
-      child.stdin.end();
-    });
+  it('removes the limit with maxChars=none', async () => {
+    const response = await callExec('echo ' + 'x'.repeat(10000), 'none');
 
-    it('should allow unlimited characters with maxChars=0', () => {
-      const veryLongCommand = 'echo ' + 'x'.repeat(10000);
-      const args = [
-        '--host=127.0.0.1',
-        '--user=test',
-        '--password=secret',
-        '--timeout=5000',
-        '--maxChars=0'
-      ];
-      
-      const child = spawn('node', [testServerPath, ...args], {
-        stdio: ['pipe', 'pipe', 'pipe']
-      });
-      
-      const toolCall = {
-        jsonrpc: '2.0',
-        id: 1,
-        method: 'tools/call',
-        params: {
-          name: 'exec',
-          arguments: {
-            command: veryLongCommand
-          }
-        }
-      };
-      
-      child.stdin.write(JSON.stringify(toolCall) + '\n');
-      
-      let output = '';
-      child.stdout.on('data', (data) => {
-        output += data.toString();
-      });
-      
-      child.on('close', () => {
-        const response = JSON.parse(output);
-        // Should not have a length error - might have SSH connection error instead
-        expect(response.error.message).not.toContain('Command is too long');
-      });
-      
-      child.stdin.end();
-    });
+    expect(responseText(response)).not.toContain('Command is too long');
   });
 
-  describe('invalid maxChars values', () => {
-    it('should fall back to default for invalid string values', () => {
-      const longCommand = 'echo ' + 'x'.repeat(1000);
-      const args = [
-        '--host=127.0.0.1',
-        '--user=test',
-        '--password=secret',
-        '--timeout=5000',
-        '--maxChars=invalid'
-      ];
-      
-      const child = spawn('node', [testServerPath, ...args], {
-        stdio: ['pipe', 'pipe', 'pipe']
-      });
-      
-      const toolCall = {
-        jsonrpc: '2.0',
-        id: 1,
-        method: 'tools/call',
-        params: {
-          name: 'exec',
-          arguments: {
-            command: longCommand
-          }
-        }
-      };
-      
-      child.stdin.write(JSON.stringify(toolCall) + '\n');
-      
-      let output = '';
-      child.stdout.on('data', (data) => {
-        output += data.toString();
-      });
-      
-      child.on('close', () => {
-        const response = JSON.parse(output);
-        expect(response.error.message).toContain('Command is too long (max 1000 characters)');
-      });
-      
-      child.stdin.end();
-    });
+  it('removes the limit with maxChars=0', async () => {
+    const response = await callExec('echo ' + 'x'.repeat(10000), '0');
+
+    expect(responseText(response)).not.toContain('Command is too long');
+  });
+
+  it('falls back to the default limit for invalid values', async () => {
+    const response = await callExec('echo ' + 'x'.repeat(1000), 'invalid');
+
+    expect(responseText(response)).toContain('Command is too long (max 1000 characters)');
   });
 });

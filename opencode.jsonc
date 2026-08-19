@@ -5,8 +5,8 @@
     "ssh-mcp-server": {
       "type": "local",
       "command": [
-        "node",
-        "build/index.js",
+        "bun",
+        "src/index.ts",
         "--host=127.0.0.1",
         "--port=2222",
         "--user=test",

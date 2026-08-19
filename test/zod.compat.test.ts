@@ -1,4 +1,4 @@
-import { describe, it, expect } from 'vitest';
+import { describe, it, expect } from 'bun:test';
 
 describe('zod compatibility with MCP SDK', async () => {
   it('app zod schemas expose _parse expected by SDK (regression for issue #10)', async () => {

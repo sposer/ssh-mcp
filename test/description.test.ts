@@ -1,8 +1,8 @@
-import { describe, it, expect, beforeAll } from 'vitest';
+import { describe, it, expect, beforeAll } from 'bun:test';
 import { spawn } from 'child_process';
 import { join } from 'path';
 
-const testServerPath = join(process.cwd(), 'build', 'index.js');
+const testServerPath = join(process.cwd(), 'src', 'index.ts');
 const START_TIMEOUT = 10000;
 
 beforeAll(() => {
@@ -21,7 +21,7 @@ function runMcpCommand(command: string, description?: string, extraArgs: string[
   ];
 
   return new Promise((resolve, reject) => {
-    const child = spawn('node', args, { stdio: ['pipe', 'pipe', 'pipe'], env: { ...process.env, SSH_MCP_TEST: '1' } });
+    const child = spawn(process.execPath, args, { stdio: ['pipe', 'pipe', 'pipe'], env: { ...process.env, SSH_MCP_TEST: '1' } });
     let buffer = '';
     const startup = setTimeout(() => {
       child.kill();

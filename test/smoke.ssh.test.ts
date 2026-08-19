@@ -1,4 +1,4 @@
-import { describe, it, expect } from 'vitest';
+import { describe, it, expect } from 'bun:test';
 import { execSshCommand, sanitizeCommand } from '../src/index';
 
 const host = process.env.SSH_HOST || '127.0.0.1';

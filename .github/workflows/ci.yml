@@ -26,10 +26,8 @@ jobs:
           --health-retries=30
     steps:
       - uses: actions/checkout@v4
-      - uses: actions/setup-node@v4
-        with:
-          node-version: 20
-      - run: npm ci
+      - uses: oven-sh/setup-bun@v2
+      - run: bun install --frozen-lockfile
       - name: Wait for sshd
         run: |
           for i in {1..60}; do
@@ -37,13 +35,14 @@ jobs:
             sleep 1
           done
           echo "sshd not ready" && exit 1
+      - name: Typecheck
+        run: bun run typecheck
+      - name: Build
+        run: bun run build
       - name: Run tests
         env:
-          SSH_MCP_DISABLE_MAIN: "1"
           SSH_HOST: 127.0.0.1
           SSH_PORT: "2222"
           SSH_USER: test
           SSH_PASSWORD: secret
-        run: npm test
-
-
+        run: bun run test

@@ -1,4 +1,4 @@
-#!/usr/bin/env node
+#!/usr/bin/env bun
 
 import { McpServer } from '@modelcontextprotocol/sdk/server/mcp.js';
 import { McpError, ErrorCode } from "@modelcontextprotocol/sdk/types.js";
@@ -35,7 +35,7 @@ const environmentConfigNames = {
   maxChars: 'SSH_MCP_MAX_CHARS',
 } as const satisfies Record<Exclude<ConfigKey, 'disableSudo'>, string>;
 
-// Example usage: node build/index.js --host=1.2.3.4 --port=22 --user=root --key=path/to/key --timeout=5000 --disableSudo
+// Example usage: bun src/index.ts --host=1.2.3.4 --port=22 --user=root --key=path/to/key --timeout=5000 --disableSudo
 export function parseArgv(args: string[] = process.argv.slice(2)): ArgumentConfig {
   const config: ArgumentConfig = {};
   for (const argument of args) {
