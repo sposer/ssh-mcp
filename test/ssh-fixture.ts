@@ -1,5 +1,6 @@
 import { generateKeyPairSync } from 'crypto';
-import { spawn } from 'child_process';
+import { execFileSync, spawn } from 'child_process';
+import type { Socket } from 'net';
 import { Connection, Server } from 'ssh2';
 
 export async function startSshServer(onConnection: (client: Connection) => void) {
@@ -31,7 +32,9 @@ export async function startSshServer(onConnection: (client: Connection) => void)
     privateKeyPem,
     close: () => new Promise<void>((resolve, reject) => {
       server.close(error => error ? reject(error) : resolve());
-      for (const client of clients) client.end();
+      // decision: destroy fixture sockets at teardown; not wait for SSH end because Bun 1.3 retains a half-closed server peer after authentication rejection.
+      // revisit when ssh2 exposes server-side connection destruction without its socket field.
+      for (const client of clients) (client as Connection & { _sock: Socket })._sock.destroy();
     }),
   };
 }
@@ -75,4 +78,10 @@ export async function startShellServer(options: {
       });
     });
   });
+}
+
+export function prepareLinuxSshFixture(container: string, username: string): void {
+  // The caller explicitly selects a disposable container; no production SSH account is changed.
+  execFileSync('docker', ['exec', '-e', `SSH_MCP_TEST_USER=${username}`, container, 'sh', '-c',
+    'chmod u+s /bin/su; echo root:secret | chpasswd; printf "Defaults:%s lecture=never\\n" "$SSH_MCP_TEST_USER" > /etc/sudoers.d/ssh-mcp-test; chmod 0440 /etc/sudoers.d/ssh-mcp-test']);
 }

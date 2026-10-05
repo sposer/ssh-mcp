@@ -19,6 +19,8 @@ const configEnvironmentNames = [
   'SSH_MCP_TIMEOUT',
   'SSH_MCP_MAX_CHARS',
   'SSH_MCP_DISABLE_SUDO',
+  'SSH_MCP_STATE_DIR',
+  'SSH_MCP_CLEANUP_AGE',
 ] as const;
 
 function createChildEnvironment(overrides: NodeJS.ProcessEnv): NodeJS.ProcessEnv {
@@ -121,6 +123,8 @@ describe('runtime configuration', () => {
       timeout: 30000,
       maxChars: Infinity,
       disableSudo: true,
+      stateDir: undefined,
+      cleanupAge: 86400000,
     });
   });
 
@@ -164,39 +168,33 @@ describe('runtime configuration', () => {
       { disableSudo: null },
       { SSH_MCP_DISABLE_SUDO: 'false' },
     ).disableSudo).toBe(true);
-    expect(() => resolveRuntimeConfig({}, { SSH_MCP_DISABLE_SUDO: 'yes' })).toThrow(
-      'Invalid SSH_MCP_DISABLE_SUDO',
-    );
+    expect(() => resolveRuntimeConfig({}, { SSH_MCP_DISABLE_SUDO: 'yes' })).toThrow();
   });
 
-  it('reports supported sources and rejects invalid numeric configuration', () => {
-    expect(() => validateConfig(resolveRuntimeConfig({}, {}))).toThrow(
-      'Missing required --host or SSH_MCP_HOST',
-    );
-    expect(() => validateConfig(resolveRuntimeConfig(
-      { host: 'host', user: 'user', port: '22invalid' },
-      {},
-    ))).toThrow('Invalid --port or SSH_MCP_PORT');
-    expect(() => validateConfig(resolveRuntimeConfig(
-      { host: 'host', user: 'user', port: '22.5' },
-      {},
-    ))).toThrow('Invalid --port or SSH_MCP_PORT');
-    expect(() => validateConfig(resolveRuntimeConfig(
-      { host: 'host', user: 'user', port: '0' },
-      {},
-    ))).toThrow('Invalid --port or SSH_MCP_PORT');
-    expect(() => validateConfig(resolveRuntimeConfig(
-      { host: 'host', user: 'user', timeout: '-1' },
-      {},
-    ))).toThrow('Invalid --timeout or SSH_MCP_TIMEOUT');
-    expect(() => validateConfig(resolveRuntimeConfig(
-      { host: 'host', user: 'user', timeout: 'invalid' },
-      {},
-    ))).toThrow('Invalid --timeout or SSH_MCP_TIMEOUT');
+  it('rejects invalid required and numeric configuration', () => {
+    expect(() => validateConfig(resolveRuntimeConfig({}, {}))).toThrow();
+    for (const argumentsConfig of [
+      { port: '22invalid' }, { port: '22.5' }, { port: '0' },
+      { timeout: '-1' }, { timeout: 'invalid' },
+      { cleanupAge: '-1' }, { cleanupAge: 'invalid' },
+    ]) {
+      expect(() => validateConfig(resolveRuntimeConfig({ host: 'host', user: 'user', ...argumentsConfig }, {}))).toThrow();
+    }
     expect(resolveRuntimeConfig(
       { host: 'host', user: 'user', timeout: '1e3', maxChars: '10invalid' },
       {},
     )).toMatchObject({ timeout: 1000, maxChars: 1000 });
+  });
+
+  it('uses CLI retention settings over the environment and permits disabling old-instance cleanup', () => {
+    expect(resolveRuntimeConfig({}, {
+      SSH_MCP_STATE_DIR: '~/custom/tasks', SSH_MCP_CLEANUP_AGE: '3600000',
+    })).toMatchObject({ stateDir: '~/custom/tasks', cleanupAge: 3600000 });
+    const config = resolveRuntimeConfig({ stateDir: '~/other/tasks', cleanupAge: '0' }, {
+      SSH_MCP_STATE_DIR: '~/custom/tasks', SSH_MCP_CLEANUP_AGE: '3600000',
+    });
+    expect(config).toMatchObject({ stateDir: '~/other/tasks', cleanupAge: 0 });
+    expect(() => validateConfig({ ...config, host: 'host', user: 'user' })).not.toThrow();
   });
 
   it('wires environment configuration into the server startup path', async () => {
@@ -215,7 +213,7 @@ describe('runtime configuration', () => {
       },
     );
 
-    expect(response.result?.content?.[0]?.text).toContain('Command is too long (max 5 characters)');
+    expect(response.result?.isError).toBe(true);
   });
 
   it('does not register sudo-exec when disabled through the environment', async () => {

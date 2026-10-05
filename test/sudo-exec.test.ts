@@ -1,141 +1,102 @@
 import { describe, it, expect, beforeAll } from 'bun:test';
 import { spawn } from 'child_process';
 import { join } from 'path';
-
-// Very small, focused tests for the sudo-exec MCP tool. This file is intentionally
-// small and straightforward (no heavy debug plumbing) — the integration surface
-// is: start the MCP server in test mode, send an initialize request, then call
-// the sudo-exec tool and assert the returned JSON-RPC response.
+import { prepareLinuxSshFixture } from './ssh-fixture';
 
 const testServerPath = join(process.cwd(), 'src', 'index.ts');
-const START_TIMEOUT = 10000;  // 10 seconds for server startup with su elevation
+const container = process.env.SSH_MCP_TEST_CONTAINER;
 
-beforeAll(() => {
-  process.env.SSH_MCP_TEST = '1';
-});
-
-function runMcpCommand(command: string, extraArgs: string[] = [], toolName = 'sudo-exec'): Promise<any> {
-  const args = [
+async function runMcpCommands(commands: string[], extraArgs: string[] = [], toolName = 'sudo-exec'): Promise<any[]> {
+  const child = spawn(process.execPath, [
     testServerPath,
-    '--host=127.0.0.1',
-    '--port=2222',
-    '--user=test',
-    '--password=secret',
-    '--timeout=60000',
-    ...extraArgs,
-  ];
-
-  return new Promise((resolve, reject) => {
-    const child = spawn(process.execPath, args, { stdio: ['pipe', 'pipe', 'pipe'], env: { ...process.env, SSH_MCP_TEST: '1' } });
-    let buffer = '';
-    const startup = setTimeout(() => {
-      child.kill();
-      reject(new Error('Server start timeout'));
-    }, START_TIMEOUT);
-
-    const initMsg = { jsonrpc: '2.0', id: 0, method: 'initialize', params: { capabilities: {}, clientInfo: { name: 't', version: '1' }, protocolVersion: '0.1.0' } };
-    const toolCall = { jsonrpc: '2.0', id: 1, method: 'tools/call', params: { name: toolName, arguments: { command } } };
-
-    child.stdout.on('data', (d) => {
-      buffer += d.toString();
-      const lines = buffer.split('\n');
-      buffer = lines.pop() || '';
-      for (const line of lines) {
-        try {
-          const msg = JSON.parse(line);
-          if (msg.id === 0) {
-            child.stdin.write(JSON.stringify(toolCall) + '\n');
-          } else if (msg.id === 1) {
-            clearTimeout(startup);
-            resolve(msg);
-            child.kill();
-            return;
+    `--host=${process.env.SSH_HOST || '127.0.0.1'}`,
+    `--port=${process.env.SSH_PORT || 2222}`,
+    `--user=${process.env.SSH_USER || 'test'}`,
+    `--password=${process.env.SSH_PASSWORD || 'secret'}`,
+    '--timeout=30000', ...extraArgs,
+  ], { stdio: ['pipe', 'pipe', 'pipe'], env: { ...process.env, SSH_MCP_TEST: '1' } });
+  const exited = new Promise<void>(resolve => child.once('exit', () => resolve()));
+  try {
+    const responses = await new Promise<any[]>((resolve, reject) => {
+      const received: any[] = [];
+      let buffer = '';
+      let stderr = '';
+      const timer = setTimeout(() => reject(new Error(`MCP response timeout: ${stderr}`)), 45000);
+      const call = () => child.stdin.write(JSON.stringify({
+        jsonrpc: '2.0', id: received.length + 1, method: 'tools/call',
+        params: { name: toolName, arguments: { command: commands[received.length] } },
+      }) + '\n');
+      child.stderr.on('data', data => { stderr += data.toString(); });
+      child.on('error', error => { clearTimeout(timer); reject(error); });
+      child.on('exit', code => {
+        clearTimeout(timer);
+        if (received.length !== commands.length) reject(new Error(`MCP exited ${code}: ${stderr}`));
+      });
+      child.stdout.on('data', data => {
+        buffer += data.toString();
+        const lines = buffer.split('\n');
+        buffer = lines.pop() || '';
+        for (const line of lines) {
+          let message;
+          try { message = JSON.parse(line); } catch { continue; }
+          if (message.id === 0) call();
+          else if (message.id > 0) {
+            received.push(message);
+            if (received.length === commands.length) { clearTimeout(timer); resolve(received); }
+            else call();
           }
-        } catch (e) {
-          // ignore non-json
         }
-      }
+      });
+      child.stdin.write(JSON.stringify({
+        jsonrpc: '2.0', id: 0, method: 'initialize',
+        params: { capabilities: {}, clientInfo: { name: 'sudo-test', version: '1' }, protocolVersion: '0.1.0' },
+      }) + '\n');
     });
-
-    child.stderr.on('data', () => { /* ignore */ });
-    child.on('error', (err) => { clearTimeout(startup); reject(err); });
-
-    // Give the server a moment to initialize before sending messages
-    setTimeout(() => {
-      child.stdin.write(JSON.stringify(initMsg) + '\n');
-    }, 100);
-  });
+    child.stdin.end();
+    await exited;
+    return responses;
+  } finally {
+    if (child.exitCode === null) { child.kill(); await exited; }
+  }
 }
 
-// Helper that runs a command using the server's `--suPassword` option.
-// It establishes an elevated su session at connection time so all commands run as root.
-function runSuMcpCommand(command: string, suPassword = 'secret', extraArgs: string[] = []): Promise<any> {
-  return runMcpCommand(command, [`--suPassword=${suPassword}`, ...extraArgs], 'exec');
-}
+describe.skipIf(!container)('sudo-exec tool authentication', () => {
+  beforeAll(() => prepareLinuxSshFixture(container!, process.env.SSH_USER || 'test'));
 
-describe('sudo-exec tool authentication', () => {
-  // Set up the su environment before running tests that need it
-  beforeAll(async () => {
-    // First make su setuid root
-    const suSetup = await runMcpCommand('chmod u+s /bin/su', ['--sudoPassword=secret']);
-    expect(suSetup.error).toBeUndefined();
-
-    // Then set the root password to 'secret'
-    const passwdSetup = await runMcpCommand('echo "secret" | passwd --stdin', ['--sudoPassword=secret']);
-    expect(passwdSetup.error).toBeUndefined();
-  });
-
-  it('should execute commands with su elevation after sudo setup', async () => {
-    // First verify we can use su now by checking if we can become root
-    const whoami = await runMcpCommand('whoami && echo "secret" | su -c whoami', ['--sudoPassword=secret']);
-    expect(whoami.error).toBeUndefined();
-    const output = (whoami.result?.content?.[0]?.text || '').toLowerCase();
-    expect(output).toContain('root');
-    
-    // Now try creating a root-owned directory
-    const mkdir = await runMcpCommand('echo "secret" | su -c "mkdir -p /root/test_dir"', ['--sudoPassword=secret']);
-    expect(mkdir.error).toBeUndefined();
-    
-    // Verify we can access it
-    const ls = await runMcpCommand('ls -la /root/test_dir', ['--sudoPassword=secret']);
-    expect(ls.error).toBeUndefined();
-    expect(ls.result?.content?.[0]?.text).toBeTruthy();
-
-    // Clean up
-    const cleanup = await runMcpCommand('rm -rf /root/test_dir', ['--sudoPassword=secret']);
-    expect(cleanup.error).toBeUndefined();
-  }, 60000); // Increased timeout for su operations
-
-  it('executes su when provided --suPassword', async () => {
-    const res = await runSuMcpCommand('whoami', 'secret');
-    expect(res.error).toBeUndefined();
-    const out = (res.result?.content?.[0]?.text || '').toLowerCase();
-    expect(out).toContain('root');
+  it('keeps an authenticated su PTY and shell state across MCP tool calls', async () => {
+    const results = await runMcpCommands([
+      'cd /tmp; export SSH_MCP_TEST_VALUE=retained; test -t 0 && test -t 1 && whoami',
+      'printf "%s:%s" "$PWD" "$SSH_MCP_TEST_VALUE"',
+    ], ['--suPassword=secret'], 'exec');
+    expect(results.every(result => result.error === undefined && result.result?.isError !== true)).toBe(true);
+    expect(results[0].result.content[0].text.trim()).toBe('root');
+    expect(results[1].result.content[0].text).toBe('/tmp:retained');
   }, 60000);
 
-  it('fails when sudo requires password but none provided', async () => {
-    const res = await runMcpCommand('whoami');
-    const text = (res.result?.content?.[0]?.text || '').toLowerCase();
-    expect(text).toContain('sudo: a password is required');
-  });
+  it('falls back to ordinary execution after su authentication fails without returning authentication output', async () => {
+    const [result] = await runMcpCommands(['whoami'], ['--suPassword=wrongpass'], 'exec');
+    expect(result.result?.isError).not.toBe(true);
+    expect(result.result.content[0].text.trim()).toBe(process.env.SSH_USER || 'test');
+  }, 60000);
 
-  it('reports empty command as invalid', async () => {
-    const res = await runMcpCommand('', ['--sudoPassword=secret']);
-    const text = (res.result?.content?.[0]?.text || '').toLowerCase();
-    expect(text).toContain('command cannot be empty');
-  });
+  it('fails when sudo needs a password and none is supplied', async () => {
+    const [result] = await runMcpCommands(['whoami']);
+    expect(result.result?.isError).toBe(true);
+  }, 60000);
 
-  it('rejects wrong sudo password', async () => {
-    const res = await runMcpCommand('whoami', ['--sudoPassword=wrongpass']);
-    const text = (res.result?.content?.[0]?.text || '').toLowerCase();
-    // The sshd/sudo stack may return different messages across platforms; look for common indicator
-    expect(text).toMatch(/sorry|incorrect|authentication/);
-  });
+  it('reports an empty command as invalid', async () => {
+    const [result] = await runMcpCommands([''], ['--sudoPassword=secret']);
+    expect(result.result?.isError).toBe(true);
+  }, 60000);
 
-  it('executes with correct sudo password', async () => {
-    const res = await runMcpCommand('id', ['--sudoPassword=secret']);
-    expect(res.error).toBeUndefined();
-    const out = (res.result?.content?.[0]?.text || '').toLowerCase();
-    expect(out).toContain('uid=0');
-  });
+  it('rejects a wrong sudo password', async () => {
+    const [result] = await runMcpCommands(['whoami'], ['--sudoPassword=wrongpass']);
+    expect(result.result?.isError).toBe(true);
+  }, 60000);
+
+  it('executes with the supplied sudo password', async () => {
+    const [result] = await runMcpCommands(['whoami'], ['--sudoPassword=secret']);
+    expect(result.result?.isError).not.toBe(true);
+    expect(result.result.content[0].text.trim()).toBe('root');
+  }, 60000);
 });

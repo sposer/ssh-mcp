@@ -35,6 +35,8 @@ jobs:
             sleep 1
           done
           echo "sshd not ready" && exit 1
+      - name: Prepare native Linux test tools
+        run: docker exec '${{ job.services.sshd.id }}' apk add --no-cache util-linux-misc
       - name: Typecheck
         run: bun run typecheck
       - name: Build
@@ -45,4 +47,18 @@ jobs:
           SSH_PORT: "2222"
           SSH_USER: test
           SSH_PASSWORD: secret
+          SSH_MCP_TEST_CONTAINER: ${{ job.services.sshd.id }}
+        run: bun run test
+
+  windows:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: oven-sh/setup-bun@v2
+      - run: bun install --frozen-lockfile
+      - name: Typecheck
+        run: bun run typecheck
+      - name: Build
+        run: bun run build
+      - name: Native Windows and SSH protocol tests
         run: bun run test

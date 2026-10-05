@@ -2,13 +2,16 @@
 
 import { McpServer } from '@modelcontextprotocol/sdk/server/mcp.js';
 import { McpError, ErrorCode } from "@modelcontextprotocol/sdk/types.js";
-import { Client, ClientChannel } from 'ssh2';
 import { z } from 'zod';
 import { StdioServerTransport } from '@modelcontextprotocol/sdk/server/stdio.js';
-import { randomUUID } from 'crypto';
 import { readFile } from 'fs/promises';
+import { SSHConnectionManager, type SSHConfig } from './connection';
+import { RemoteSession, defaultCleanupAge, type ExecutionResult } from './remote';
 
-type ConfigKey = 'host' | 'port' | 'user' | 'password' | 'key' | 'suPassword' | 'sudoPassword' | 'timeout' | 'maxChars' | 'disableSudo';
+export { SSHConnectionManager, type SSHConfig } from './connection';
+export { createSudoExecution, type SudoExecution } from './remote';
+
+type ConfigKey = 'host' | 'port' | 'user' | 'password' | 'key' | 'suPassword' | 'sudoPassword' | 'timeout' | 'maxChars' | 'disableSudo' | 'stateDir' | 'cleanupAge';
 type ArgumentConfig = Partial<Record<ConfigKey, string | null>>;
 
 export interface RuntimeConfig {
@@ -22,6 +25,8 @@ export interface RuntimeConfig {
   timeout: number;
   maxChars: number;
   disableSudo: boolean;
+  stateDir?: string;
+  cleanupAge: number;
 }
 
 const environmentConfigNames = {
@@ -34,6 +39,8 @@ const environmentConfigNames = {
   sudoPassword: 'SSH_MCP_SUDO_PASSWORD',
   timeout: 'SSH_MCP_TIMEOUT',
   maxChars: 'SSH_MCP_MAX_CHARS',
+  stateDir: 'SSH_MCP_STATE_DIR',
+  cleanupAge: 'SSH_MCP_CLEANUP_AGE',
 } as const satisfies Record<Exclude<ConfigKey, 'disableSudo'>, string>;
 
 // Example usage: bun src/index.ts --host=1.2.3.4 --port=22 --user=root --key=path/to/key --timeout=5000 --disableSudo
@@ -128,6 +135,8 @@ export function resolveRuntimeConfig(argumentsConfig: ArgumentConfig, environmen
     timeout: parseInteger(timeoutValue, 60000),
     maxChars: parseMaxChars(argumentOrEnvironmentValue(argumentsConfig, environment, 'maxChars')),
     disableSudo: resolveDisableSudo(argumentsConfig, environment),
+    stateDir: nonEmptyString(argumentOrEnvironmentValue(argumentsConfig, environment, 'stateDir')),
+    cleanupAge: parseInteger(argumentOrEnvironmentValue(argumentsConfig, environment, 'cleanupAge'), defaultCleanupAge),
   };
 }
 
@@ -140,6 +149,9 @@ export function validateConfig(config: RuntimeConfig): void {
   }
   if (isNaN(config.timeout) || config.timeout < 0) {
     errors.push('Invalid --timeout or SSH_MCP_TIMEOUT');
+  }
+  if (isNaN(config.cleanupAge) || config.cleanupAge < 0) {
+    errors.push('Invalid --cleanupAge or SSH_MCP_CLEANUP_AGE');
   }
   if (errors.length > 0) {
     throw new Error('Configuration error:\n' + errors.join('\n'));
@@ -178,397 +190,10 @@ export function sanitizeCommand(command: string): string {
   return trimmedCommand;
 }
 
-// Escape command for use in shell contexts (like pkill)
-export function escapeCommandForShell(command: string): string {
-  // Replace single quotes with escaped single quotes
-  return command.replace(/'/g, "'\"'\"'");
-}
-
-export interface SudoExecution {
-  command: string;
-  stdin?: string;
-}
-
-export function createSudoExecution(command: string, sudoPassword?: string): SudoExecution {
-  const escapedCommand = command.replace(/'/g, "'\\''");
-  if (!sudoPassword) {
-    return { command: `sudo -n sh -c '${escapedCommand}'` };
-  }
-
-  return {
-    command: `sudo -p "" -S sh -c '${escapedCommand}'`,
-    stdin: `${sudoPassword}\n`,
-  };
-}
-
-// SSH Connection Manager to maintain persistent connection
-export interface SSHConfig {
-  host: string;
-  port: number;
-  username: string;
-  password?: string;
-  privateKey?: string;
-  suPassword?: string;
-  sudoPassword?: string;  // Password for sudo commands specifically (if different from suPassword)
-}
-
-export class SSHConnectionManager {
-  private conn: Client | null = null;
-  private sshConfig: SSHConfig;
-  private isConnecting = false;
-  private connectionPromise: Promise<void> | null = null;
-  private suShell: ClientChannel | null = null;
-  private suPrompt: string | null = null;
-  private suPromise: Promise<void> | null = null;
-  private suExecutionQueue: Promise<void> = Promise.resolve();
-  private isElevated = false;
-
-  constructor(config: SSHConfig) {
-    this.sshConfig = config;
-  }
-
-  async connect(): Promise<void> {
-    if (this.conn && this.isConnected()) {
-      return; // Already connected
-    }
-
-    if (this.isConnecting && this.connectionPromise) {
-      return this.connectionPromise; // Wait for ongoing connection
-    }
-
-    this.isConnecting = true;
-    this.connectionPromise = new Promise((resolve, reject) => {
-      this.conn = new Client();
-
-      const timeoutId = setTimeout(() => {
-        this.conn?.end();
-        this.conn = null;
-        this.isConnecting = false;
-        this.connectionPromise = null;
-        reject(new McpError(ErrorCode.InternalError, 'SSH connection timeout'));
-      }, 30000); // 30 seconds connection timeout
-
-      this.conn.on('ready', async () => {
-        clearTimeout(timeoutId);
-        this.isConnecting = false;
-
-        // In test mode, don't wait for su elevation during connection setup, as it
-        // may cause JSON-RPC server initialization to hang. Instead, elevation will
-        // be triggered on-demand when a command is executed.
-        // In production, elevation during connection is desirable for robustness.
-        if (this.sshConfig.suPassword && !process.env.SSH_MCP_TEST) {
-          try {
-            await this.ensureElevated();
-          } catch (err) {
-            // Do not reject the connection; just log the error. Subsequent commands
-            // will either use the su shell if available or fall back to normal execution.
-          }
-        }
-
-        resolve();
-      });
-
-      this.conn.on('error', (err: Error) => {
-        clearTimeout(timeoutId);
-        this.conn = null;
-        this.clearSuSession(false);
-        this.isConnecting = false;
-        this.connectionPromise = null;
-        reject(new McpError(ErrorCode.InternalError, `SSH connection error: ${err.message}`));
-      });
-
-      this.conn.on('end', () => {
-        console.error('SSH connection ended');
-        this.conn = null;
-        this.clearSuSession(false);
-        this.isConnecting = false;
-        this.connectionPromise = null;
-      });
-
-      this.conn.on('close', () => {
-        console.error('SSH connection closed');
-        this.conn = null;
-        this.clearSuSession(false);
-        this.isConnecting = false;
-        this.connectionPromise = null;
-      });
-
-      this.conn.connect(this.sshConfig);
-    });
-
-    return this.connectionPromise;
-  }
-
-  isConnected(): boolean {
-    return this.conn !== null
-      && !this.isConnecting
-      && (this.conn as any)._sock
-      && !(this.conn as any)._sock.destroyed;
-  }
-
-  getSudoPassword(): string | undefined {
-    return this.sshConfig.sudoPassword;
-  }
-
-  getSuPassword(): string | undefined {
-    return this.sshConfig.suPassword;
-  }
-
-  getSuShell(): ClientChannel | null {
-    return this.suShell;
-  }
-
-  isElevatedSession(): boolean {
-    return this.isElevated && this.suShell !== null && this.suPrompt !== null;
-  }
-
-  private clearSuSession(closeShell: boolean): void {
-    const shell = this.suShell;
-    this.suShell = null;
-    this.suPrompt = null;
-    this.isElevated = false;
-    if (closeShell && shell) {
-      try { shell.end(); } catch (e) { /* ignore */ }
-    }
-  }
-
-  executeInSuShell(command: string, timeout: number): Promise<string> {
-    const execution = this.suExecutionQueue.then(() => this.runSuCommand(command, timeout));
-    this.suExecutionQueue = execution.then(() => undefined, () => undefined);
-    return execution;
-  }
-
-  private runSuCommand(command: string, timeout: number): Promise<string> {
-    const shell = this.suShell;
-    const prompt = this.suPrompt;
-    if (!this.isElevated || !shell || !prompt) {
-      throw new McpError(ErrorCode.InternalError, 'su shell is not available');
-    }
-
-    return new Promise((resolve, reject) => {
-      let buffer = '';
-      let settled = false;
-      let timeoutId: NodeJS.Timeout;
-
-      const cleanup = () => {
-        clearTimeout(timeoutId);
-        shell.removeListener('data', dataHandler);
-        shell.removeListener('close', closeHandler);
-        shell.removeListener('error', errorHandler);
-      };
-
-      const rejectExecution = (error: McpError, invalidateShell: boolean) => {
-        if (settled) return;
-        settled = true;
-        cleanup();
-        if (invalidateShell && this.suShell === shell) {
-          this.clearSuSession(true);
-        }
-        reject(error);
-      };
-
-      const dataHandler = (data: Buffer) => {
-        buffer += data.toString();
-        const promptIndex = buffer.indexOf(prompt);
-        if (promptIndex === -1 || settled) return;
-
-        settled = true;
-        cleanup();
-        resolve(buffer.slice(0, promptIndex));
-      };
-
-      const closeHandler = () => {
-        if (this.suShell === shell) {
-          this.clearSuSession(false);
-        }
-        rejectExecution(new McpError(ErrorCode.InternalError, 'su shell closed during command execution'), false);
-      };
-
-      const errorHandler = (error: Error) => {
-        rejectExecution(new McpError(ErrorCode.InternalError, `su shell error: ${error.message}`), true);
-      };
-
-      timeoutId = setTimeout(() => {
-        rejectExecution(
-          new McpError(ErrorCode.InternalError, `Command execution timed out after ${timeout}ms`),
-          true,
-        );
-      }, timeout);
-
-      shell.on('data', dataHandler);
-      shell.once('close', closeHandler);
-      shell.once('error', errorHandler);
-
-      try {
-        shell.write(command + '\n');
-      } catch (error) {
-        const message = error instanceof Error ? error.message : String(error);
-        rejectExecution(new McpError(ErrorCode.InternalError, `Failed to write to su shell: ${message}`), true);
-      }
-    });
-  }
-
-  async setSuPassword(pwd?: string): Promise<void> {
-    this.sshConfig.suPassword = pwd;
-    if (pwd) {
-      try {
-        await this.ensureElevated();
-      } catch (err) {
-        console.error('setSuPassword: failed to elevate to su shell:', err);
-      }
-    } else {
-      // If clearing suPassword, drop any existing suShell
-      this.clearSuSession(true);
-    }
-  }
-
-  async ensureElevated(): Promise<void> {
-    if (this.isElevated && this.suShell && this.suPrompt) return;
-    if (!this.sshConfig.suPassword) return;
-    if (this.suPromise) return this.suPromise;
-
-    this.suPromise = new Promise((resolve, reject) => {
-      const conn = this.getConnection();
-      const promptId = randomUUID();
-      const prompt = `__SSH_MCP_PROMPT_${promptId}__`;
-      let stream: ClientChannel | null = null;
-      let onData: ((data: Buffer) => void) | null = null;
-      let settled = false;
-
-      const cleanup = (closeStream: boolean) => {
-        if (stream && onData) stream.removeListener('data', onData);
-        if (closeStream && stream) {
-          try { stream.end(); } catch (e) { /* ignore */ }
-        }
-      };
-
-      const rejectElevation = (error: McpError, closeStream: boolean) => {
-        if (settled) return;
-        settled = true;
-        clearTimeout(timeoutId);
-        cleanup(closeStream);
-        this.suPromise = null;
-        reject(error);
-      };
-
-      const timeoutId = setTimeout(() => {
-        rejectElevation(new McpError(ErrorCode.InternalError, 'su elevation timed out'), true);
-      }, 10000);
-
-      conn.shell({ term: 'xterm', cols: 80, rows: 24 }, (error: Error | undefined, channel: ClientChannel) => {
-        if (settled) {
-          if (channel) {
-            try { channel.end(); } catch (e) { /* ignore */ }
-          }
-          return;
-        }
-        if (error) {
-          rejectElevation(
-            new McpError(ErrorCode.InternalError, `Failed to start interactive shell for su: ${error.message}`),
-            false,
-          );
-          return;
-        }
-
-        stream = channel;
-        let buffer = '';
-        let passwordSent = false;
-        let promptConfigurationSent = false;
-
-        onData = (data: Buffer) => {
-          if (settled) return;
-          buffer += data.toString();
-
-          if (/authentication failure|incorrect password|su: .*failed|su: failure/i.test(buffer)) {
-            rejectElevation(new McpError(ErrorCode.InternalError, 'su authentication failed'), true);
-            return;
-          }
-
-          if (!passwordSent && /password[: ]/i.test(buffer)) {
-            passwordSent = true;
-            buffer = '';
-            try {
-              channel.write(this.sshConfig.suPassword + '\n');
-            } catch (writeError) {
-              const message = writeError instanceof Error ? writeError.message : String(writeError);
-              rejectElevation(new McpError(ErrorCode.InternalError, `Failed to send su password: ${message}`), true);
-            }
-            return;
-          }
-
-          if (!promptConfigurationSent && /#/.test(buffer)) {
-            promptConfigurationSent = true;
-            buffer = '';
-            try {
-              channel.write(`stty -echo && PS1=$(printf '__SSH_MCP_PROMPT_%s__' '${promptId}')\n`);
-            } catch (writeError) {
-              const message = writeError instanceof Error ? writeError.message : String(writeError);
-              rejectElevation(new McpError(ErrorCode.InternalError, `Failed to configure su shell: ${message}`), true);
-            }
-            return;
-          }
-
-          if (promptConfigurationSent && buffer.includes(prompt)) {
-            settled = true;
-            clearTimeout(timeoutId);
-            cleanup(false);
-            this.suShell = channel;
-            this.suPrompt = prompt;
-            this.isElevated = true;
-            this.suPromise = null;
-            resolve();
-          }
-        };
-
-        channel.on('data', onData);
-        channel.on('close', () => {
-          if (this.suShell === channel) {
-            this.clearSuSession(false);
-          }
-          if (!settled) {
-            rejectElevation(
-              new McpError(ErrorCode.InternalError, 'su shell closed before elevation completed'),
-              false,
-            );
-          }
-        });
-
-        try {
-          channel.write('su -\n');
-        } catch (writeError) {
-          const message = writeError instanceof Error ? writeError.message : String(writeError);
-          rejectElevation(new McpError(ErrorCode.InternalError, `Failed to start su: ${message}`), true);
-        }
-      });
-    });
-
-    return this.suPromise;
-  }
-
-  async ensureConnected(): Promise<void> {
-    if (!this.isConnected()) {
-      await this.connect();
-    }
-  }
-
-  getConnection(): Client {
-    if (!this.conn) {
-      throw new McpError(ErrorCode.InternalError, 'SSH connection not established');
-    }
-    return this.conn;
-  }
-
-  close(): void {
-    this.clearSuSession(true);
-    if (this.conn) {
-      this.conn.end();
-      this.conn = null;
-    }
-  }
-}
-
 let connectionManager: SSHConnectionManager | null = null;
 let connectionManagerPromise: Promise<SSHConnectionManager> | null = null;
+const sessions = new WeakMap<SSHConnectionManager, RemoteSession>();
+const lifetime = new AbortController();
 
 async function createSshConfig(config: RuntimeConfig): Promise<SSHConfig> {
   if (!config.host || !config.user) {
@@ -609,6 +234,33 @@ async function getConnectionManager(): Promise<SSHConnectionManager> {
   return connectionManagerPromise;
 }
 
+async function getSession(manager: SSHConnectionManager, signal?: AbortSignal): Promise<RemoteSession> {
+  await manager.ensureConnected(signal);
+  let session = sessions.get(manager);
+  if (!session || session.isClosed()) {
+    session = new RemoteSession(manager, { stateDir: runtimeConfig.stateDir, cleanupAge: runtimeConfig.cleanupAge });
+    sessions.set(manager, session);
+  }
+  return session;
+}
+
+function toolResult(result: ExecutionResult) {
+  if (result.code !== 0 || result.stderr) {
+    throw new McpError(ErrorCode.InternalError, `Error (code ${result.code}):\n${result.stderr || result.stdout}`);
+  }
+  return { content: [{ type: 'text' as const, text: result.stdout }] };
+}
+
+async function execute(manager: SSHConnectionManager, command: string, options: { stdin?: string; sudo?: boolean; signal?: AbortSignal } = {}) {
+  try {
+    const session = await getSession(manager, options.signal);
+    return toolResult(await session.execute(command, runtimeConfig.timeout, options));
+  } catch (error) {
+    if (error instanceof McpError) throw error;
+    throw new McpError(ErrorCode.InternalError, error instanceof Error ? error.message : String(error));
+  }
+}
+
 const server = new McpServer({
   name: 'SSH MCP Server',
   version: '1.5.0',
@@ -625,38 +277,13 @@ server.tool(
     command: z.string().describe("Shell command to execute on the remote SSH server"),
     description: z.string().optional().describe("Optional description of what this command will do"),
   },
-  async ({ command, description }) => {
-    // Sanitize command input
+  async ({ command, description }, extra) => {
     const sanitizedCommand = sanitizeCommand(command);
-
-    try {
-      const manager = await getConnectionManager();
-      await manager.ensureConnected();
-
-      if (manager.getSuPassword()) {
-        try {
-          await Promise.race([
-            manager.ensureElevated(),
-            (async () => {
-              await new Promise(resolve => setTimeout(resolve, 5000));
-              throw new Error('Elevation timeout');
-            })()
-          ]);
-        } catch {
-          // Fall back to the non-elevated connection if elevation fails.
-        }
-      }
-
-      const commandWithDescription = description
-        ? `${sanitizedCommand} # ${description.replace(/#/g, '\\#')}`
-        : sanitizedCommand;
-
-      return await execSshCommandWithConnection(manager, commandWithDescription);
-    } catch (err: any) {
-      // Wrap unexpected errors
-      if (err instanceof McpError) throw err;
-      throw new McpError(ErrorCode.InternalError, `Unexpected error: ${err?.message || err}`);
-    }
+    const manager = await getConnectionManager();
+    const commandWithDescription = description
+      ? `${sanitizedCommand} # ${description.replace(/#/g, '\\#')}`
+      : sanitizedCommand;
+    return execute(manager, commandWithDescription, { signal: AbortSignal.any([lifetime.signal, extra.signal]) });
   }
 );
 
@@ -669,237 +296,59 @@ if (!runtimeConfig.disableSudo) {
       command: z.string().describe("Shell command to execute with sudo on the remote SSH server"),
       description: z.string().optional().describe("Optional description of what this command will do"),
     },
-    async ({ command, description }) => {
+    async ({ command, description }, extra) => {
       const sanitizedCommand = sanitizeCommand(command);
-
-      try {
-        const manager = await getConnectionManager();
-        await manager.ensureConnected();
-
-        const commandWithDescription = description
-          ? `${sanitizedCommand} # ${description.replace(/#/g, '\\#')}`
-          : sanitizedCommand;
-
-        if (manager.isElevatedSession()) {
-          return await execSshCommandWithConnection(manager, commandWithDescription);
-        }
-
-        const execution = createSudoExecution(commandWithDescription, manager.getSudoPassword());
-        return await execSshCommandWithConnection(manager, execution.command, execution.stdin);
-      } catch (err: any) {
-        if (err instanceof McpError) throw err;
-        throw new McpError(ErrorCode.InternalError, `Unexpected error: ${err?.message || err}`);
-      }
+      const manager = await getConnectionManager();
+      const commandWithDescription = description
+        ? `${sanitizedCommand} # ${description.replace(/#/g, '\\#')}`
+        : sanitizedCommand;
+      return execute(manager, commandWithDescription, { sudo: true, signal: AbortSignal.any([lifetime.signal, extra.signal]) });
     }
   );
 }
 
-// New function that uses persistent connection
-export async function execSshCommandWithConnection(manager: SSHConnectionManager, command: string, stdin?: string): Promise<{ [x: string]: unknown; content: ({ [x: string]: unknown; type: "text"; text: string; } | { [x: string]: unknown; type: "image"; data: string; mimeType: string; } | { [x: string]: unknown; type: "audio"; data: string; mimeType: string; } | { [x: string]: unknown; type: "resource"; resource: any; })[] }> {
-  if (manager.isElevatedSession()) {
-    const output = await manager.executeInSuShell(command, runtimeConfig.timeout);
-    return {
-      content: [{
-        type: 'text',
-        text: output,
-      }],
-    };
-  }
-
-  return new Promise((resolve, reject) => {
-    let timeoutId: NodeJS.Timeout;
-    let isResolved = false;
-    const conn = manager.getConnection();
-
-    timeoutId = setTimeout(() => {
-      if (!isResolved) {
-        isResolved = true;
-        reject(new McpError(ErrorCode.InternalError, `Command execution timed out after ${runtimeConfig.timeout}ms`));
-      }
-    }, runtimeConfig.timeout);
-
-    // Independent exec channels remain concurrent when no persistent su shell is active.
-    conn.exec(command, (err: Error | undefined, stream: ClientChannel) => {
-      if (err) {
-        if (!isResolved) {
-          isResolved = true;
-          clearTimeout(timeoutId);
-          reject(new McpError(ErrorCode.InternalError, `SSH exec error: ${err.message}`));
-        }
-        return;
-      }
-
-      let stdout = '';
-      let stderr = '';
-
-      // If stdin provided (e.g., sudo password), write it
-      if (stdin && stdin.length > 0) {
-        try {
-          stream.write(stdin);
-        } catch (e) {
-          console.error('Error writing to stdin:', e);
-        }
-      }
-      try { stream.end(); } catch (e) { /* ignore */ }
-
-      stream.on('data', (data: Buffer) => {
-        stdout += data.toString();
-      });
-
-      stream.stderr.on('data', (data: Buffer) => {
-        stderr += data.toString();
-      });
-
-      stream.on('close', (code: number) => {
-        if (!isResolved) {
-          isResolved = true;
-          clearTimeout(timeoutId);
-          if (stderr) {
-            reject(new McpError(ErrorCode.InternalError, `Error (code ${code}):\n${stderr}`));
-          } else {
-            resolve({
-              content: [{
-                type: 'text',
-                text: stdout,
-              }],
-            });
-          }
-        }
-      });
-    });
-  });
+export async function execSshCommandWithConnection(manager: SSHConnectionManager, command: string, stdin?: string) {
+  return execute(manager, command, { stdin });
 }
 
-// Keep the old function for backward compatibility (used in tests)
-export async function execSshCommand(sshConfig: any, command: string, stdin?: string): Promise<{ [x: string]: unknown; content: ({ [x: string]: unknown; type: "text"; text: string; } | { [x: string]: unknown; type: "image"; data: string; mimeType: string; } | { [x: string]: unknown; type: "audio"; data: string; mimeType: string; } | { [x: string]: unknown; type: "resource"; resource: any; })[] }> {
-  return new Promise((resolve, reject) => {
-    const conn = new Client();
-    let timeoutId: NodeJS.Timeout;
-    let isResolved = false;
-
-    // Set up timeout
-    timeoutId = setTimeout(() => {
-      if (!isResolved) {
-        isResolved = true;
-        // Try to abort the running command before closing connection
-        const abortTimeout = setTimeout(() => {
-          // If abort command itself times out, force close connection
-          conn.end();
-        }, 5000); // 5 second timeout for abort command
-
-        conn.exec('timeout 3s pkill -f \'' + escapeCommandForShell(command) + '\' 2>/dev/null || true', (connectionError: Error | undefined, abortStream: ClientChannel | undefined) => {
-          void connectionError;
-          if (abortStream) {
-            abortStream.on('close', () => {
-              clearTimeout(abortTimeout);
-              conn.end();
-            });
-          } else {
-            clearTimeout(abortTimeout);
-            conn.end();
-          }
-        });
-        reject(new McpError(ErrorCode.InternalError, `Command execution timed out after ${runtimeConfig.timeout}ms`));
-      }
-    }, runtimeConfig.timeout);
-
-    conn.on('ready', () => {
-      conn.exec(command, (err: Error | undefined, stream: ClientChannel) => {
-        if (err) {
-          if (!isResolved) {
-            isResolved = true;
-            clearTimeout(timeoutId);
-            reject(new McpError(ErrorCode.InternalError, `SSH exec error: ${err.message}`));
-          }
-          conn.end();
-          return;
-        }
-        // If stdin provided, write it to the stream and end stdin
-        if (stdin && stdin.length > 0) {
-          try {
-            stream.write(stdin);
-          } catch (e) {
-            // ignore
-          }
-        }
-        try { stream.end(); } catch (e) { /* ignore */ }
-        let stdout = '';
-        let stderr = '';
-        stream.on('close', (code: number) => {
-          if (!isResolved) {
-            isResolved = true;
-            clearTimeout(timeoutId);
-            conn.end();
-            if (stderr) {
-              reject(new McpError(ErrorCode.InternalError, `Error (code ${code}):\n${stderr}`));
-            } else {
-              resolve({
-                content: [{
-                  type: 'text',
-                  text: stdout,
-                }],
-              });
-            }
-          }
-        });
-        stream.on('data', (data: Buffer) => {
-          stdout += data.toString();
-        });
-        stream.stderr.on('data', (data: Buffer) => {
-          stderr += data.toString();
-        });
-      });
-    });
-    conn.on('error', (err: Error) => {
-      if (!isResolved) {
-        isResolved = true;
-        clearTimeout(timeoutId);
-        reject(new McpError(ErrorCode.InternalError, `SSH connection error: ${err.message}`));
-      }
-    });
-    conn.connect(sshConfig);
-  });
+export async function execSshCommand(sshConfig: SSHConfig, command: string, stdin?: string) {
+  const manager = new SSHConnectionManager(sshConfig);
+  try {
+    return await execSshCommandWithConnection(manager, command, stdin);
+  } finally {
+    await sessions.get(manager)?.dispose();
+    manager.close();
+  }
 }
 
 async function main() {
   const transport = new StdioServerTransport();
   await server.connect(transport);
   console.error("SSH MCP Server running on stdio");
-
-  // Handle graceful shutdown
-  const cleanup = () => {
-    console.error("Shutting down SSH MCP Server...");
+  let closing = false;
+  const cleanup = async () => {
+    if (closing) return;
+    closing = true;
+    lifetime.abort(new Error('SSH MCP Server is shutting down'));
     if (connectionManager) {
+      await sessions.get(connectionManager)?.dispose();
       connectionManager.close();
       connectionManager = null;
     }
+    await server.close();
     process.exit(0);
   };
-
-  process.on('SIGINT', cleanup);
-  process.on('SIGTERM', cleanup);
-  process.on('exit', () => {
-    if (connectionManager) {
-      connectionManager.close();
-    }
-  });
+  server.server.onclose = () => { void cleanup(); };
+  process.stdin.once('end', () => { void cleanup(); });
+  process.on('SIGINT', () => { void cleanup(); });
+  process.on('SIGTERM', () => { void cleanup(); });
+  process.on('exit', () => connectionManager?.close());
 }
 
-// Initialize server in test mode for automated tests
-if (isTestMode) {
-  const transport = new StdioServerTransport();
-  server.connect(transport).catch(error => {
-    console.error("Fatal error connecting server:", error);
-    process.exit(1);
-  });
-}
-// Start server in CLI mode
-else if (isCliEnabled) {
+if (isTestMode || isCliEnabled) {
   main().catch((error) => {
     console.error("Fatal error in main():", error);
-    if (connectionManager) {
-      connectionManager.close();
-    }
+    connectionManager?.close();
     process.exit(1);
   });
 }
