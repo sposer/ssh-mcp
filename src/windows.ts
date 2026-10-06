@@ -219,7 +219,7 @@ function Run-Control {
   $directory = [string]$request.directory
   if ($request.action -eq 'init') {
     $root = [string]$request.stateDir
-    if (-not $root) { $root = Join-Path $env:USERPROFILE '.local\state\ssh-mcp\tasks' }
+    if (-not $root) { $root = Join-Path $env:USERPROFILE '.local\ssh-mcp\tasks' }
     elseif ($root.StartsWith('~/') -or $root.StartsWith('~\')) { $root = Join-Path $env:USERPROFILE $root.Substring(2) }
     $root = [IO.Path]::GetFullPath($root)
     $directory = Join-Path $root $request.instanceId

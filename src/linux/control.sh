@@ -49,7 +49,7 @@ if [ "$SSH_MCP_ACTION" = init ]; then
   for ssh_mcp_tool in flock setsid nohup base64 tail head stat; do
     command -v "$ssh_mcp_tool" >/dev/null 2>&1 || ssh_mcp_error "Remote Linux requires $ssh_mcp_tool"
   done
-  case "$SSH_MCP_ROOT" in '') SSH_MCP_ROOT="$HOME/.local/state/ssh-mcp/tasks";; '~/'*) SSH_MCP_ROOT="$HOME/${SSH_MCP_ROOT#\~/}";; esac
+  case "$SSH_MCP_ROOT" in '') SSH_MCP_ROOT="$HOME/.local/ssh-mcp/tasks";; '~/'*) SSH_MCP_ROOT="$HOME/${SSH_MCP_ROOT#\~/}";; esac
   mkdir -p "$SSH_MCP_ROOT" || ssh_mcp_error 'Cannot create remote task directory'
   SSH_MCP_ROOT=$(cd "$SSH_MCP_ROOT" && pwd -P) || exit 1
   SSH_MCP_OWNER="$SSH_MCP_ROOT/$SSH_MCP_INSTANCE"

@@ -26,7 +26,7 @@ async function shell(command: string, stdin = ''): Promise<{ stdout: Buffer; cod
   });
 }
 
-function instance(root: string, prefix = '') {
+function instance(root: string | undefined, prefix = '') {
   const base: ControlRequest = { action: 'init', instanceId: randomUUID(), stateDir: root, cleanupAge: 86400000 };
   return {
     base,
@@ -55,6 +55,26 @@ async function finished(owner: ReturnType<typeof instance>, taskId: string): Pro
 }
 
 describe.skipIf(!available)('Linux remote task protocol', () => {
+  it('resolves default and configured task roots against the remote home', async () => {
+    const home = `/tmp/ssh-mcp-${randomUUID()}`;
+    try {
+      for (const [stateDir, expectedRoot] of [
+        [undefined, `${home}/.local/ssh-mcp/tasks`],
+        ['~/custom/tasks', `${home}/custom/tasks`],
+      ] as const) {
+        const owner = instance(stateDir, `HOME='${home}' `);
+        try {
+          await owner.control('init');
+          expect(owner.base.directory).toBe(`${expectedRoot}/${owner.base.instanceId}`);
+        } finally {
+          if (owner.base.directory) await owner.control('stop');
+        }
+      }
+    } finally {
+      await shell(`rm -rf '${home}'`);
+    }
+  }, 20000);
+
   it('claims once, preserves byte offsets and exit status, and deletes command/output without enabling replay', async () => {
     const root = `/tmp/ssh-mcp-${randomUUID()}`;
     const owner = instance(root);

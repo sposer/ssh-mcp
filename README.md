@@ -95,7 +95,7 @@ Startup configuration can be provided through command-line arguments or environm
 | Command timeout | `--timeout` | `SSH_MCP_TIMEOUT` | `60000` |
 | Maximum command length | `--maxChars` | `SSH_MCP_MAX_CHARS` | `1000` |
 | Disable `sudo-exec` | `--disableSudo` | `SSH_MCP_DISABLE_SUDO` | `false` |
-| Remote task root | `--stateDir` | `SSH_MCP_STATE_DIR` | `~/.local/state/ssh-mcp/tasks` |
+| Remote task root | `--stateDir` | `SSH_MCP_STATE_DIR` | `~/.local/ssh-mcp/tasks` |
 | Orphan retention | `--cleanupAge` | `SSH_MCP_CLEANUP_AGE` | `86400000` |
 
 Configuration is read once when the server starts. Explicit CLI settings take precedence over the corresponding environment variables. Password and private key form one authentication group: specifying either one on the CLI prevents inherited environment authentication from being mixed into that selection. Empty environment values are ignored. `SSH_MCP_DISABLE_SUDO` accepts `1`, `true`, `0`, or `false`.

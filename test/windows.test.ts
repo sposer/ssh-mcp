@@ -7,10 +7,10 @@ import { setTimeout as delay } from 'timers/promises';
 import { windowsControl } from '../src/windows';
 import { parseControlResponse, type ControlRequest, type ControlResponse } from '../src/protocol';
 
-async function control(request: ControlRequest, input: string | Buffer = ''): Promise<ControlResponse> {
+async function control(request: ControlRequest, input: string | Buffer = '', environment?: NodeJS.ProcessEnv): Promise<ControlResponse> {
   const invocation = windowsControl(request, input);
   // Exercise cmd, the OpenSSH default, rather than bypass its command-line boundary.
-  const child = spawn('cmd.exe', ['/s', '/c', invocation.command], { stdio: ['pipe', 'pipe', 'pipe'] });
+  const child = spawn('cmd.exe', ['/s', '/c', invocation.command], { stdio: ['pipe', 'pipe', 'pipe'], env: environment });
   const stdout: Buffer[] = [];
   const stderr: Buffer[] = [];
   child.stdout.on('data', data => stdout.push(data));
@@ -23,14 +23,14 @@ async function control(request: ControlRequest, input: string | Buffer = ''): Pr
   return response;
 }
 
-async function instance(root: string, age = 3600000) {
+async function instance(root: string | undefined, age = 3600000, environment?: NodeJS.ProcessEnv) {
   const request: ControlRequest = { action: 'init', instanceId: randomUUID(), stateDir: root, cleanupAge: age };
-  const response = await control(request);
+  const response = await control(request, '', environment);
   request.directory = Buffer.from(response.directory!, 'base64').toString();
   request.generation = response.generation;
   return {
     request,
-    invoke: (action: ControlRequest['action'], fields: Partial<ControlRequest> = {}, input: string | Buffer = '') => control({ ...request, ...fields, action }, input),
+    invoke: (action: ControlRequest['action'], fields: Partial<ControlRequest> = {}, input: string | Buffer = '') => control({ ...request, ...fields, action }, input, environment),
   };
 }
 
@@ -59,6 +59,27 @@ async function collect(owner: Awaited<ReturnType<typeof instance>>, taskId: stri
 }
 
 describe('Windows task controller', () => {
+  it.skipIf(process.platform !== 'win32')('resolves default and configured task roots against the remote home', async () => {
+    const home = join(process.cwd(), '.ohmo', `test-windows-${randomUUID()}`);
+    const environment = { ...process.env, USERPROFILE: home };
+    await mkdir(home, { recursive: true });
+    try {
+      for (const [stateDir, expectedRoot] of [
+        [undefined, join(home, '.local', 'ssh-mcp', 'tasks')],
+        ['~/custom/tasks', join(home, 'custom', 'tasks')],
+      ] as const) {
+        const owner = await instance(stateDir, 3600000, environment);
+        try {
+          expect(owner.request.directory).toBe(join(expectedRoot, owner.request.instanceId));
+        } finally {
+          await owner.invoke('stop');
+        }
+      }
+    } finally {
+      await rm(home, { recursive: true, force: true });
+    }
+  }, 30000);
+
   it('keeps control argv below the cmd limit even for a long Unicode request', () => {
     const request: ControlRequest = { action: 'start', instanceId: randomUUID(), directory: 'C:\\tasks', generation: randomUUID(), command: '中'.repeat(10000), cleanupAge: 3600000 };
     expect(windowsControl(request).command.length).toBeLessThan(8191);
