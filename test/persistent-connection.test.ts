@@ -1,6 +1,5 @@
 import { afterEach, beforeEach, describe, expect, it } from 'bun:test';
 import { SSHConnectionManager, execSshCommandWithConnection } from '../src/index';
-import { ErrorCode } from '@modelcontextprotocol/sdk/types.js';
 
 const liveLinux = Boolean(process.env.SSH_MCP_TEST_CONTAINER);
 const config = {
@@ -25,12 +24,9 @@ describe.skipIf(!liveLinux)('persistent execution public API', () => {
     expect(manager.getConnection()).toBe(connection);
   }, 30000);
 
-  it('reports nonzero exit status and stderr while keeping the manager usable', async () => {
-    for (const command of ['exit 7', 'printf warning >&2']) {
-      const error = await execSshCommandWithConnection(manager, command).catch(error => error);
-      expect(error).toBeInstanceOf(Error);
-      expect(error.code).toBe(ErrorCode.InternalError);
-    }
+  it('returns command failure as a result and keeps stderr warnings successful without closing the manager', async () => {
+    expect((await execSshCommandWithConnection(manager, 'exit 7')).isError).toBe(true);
+    expect((await execSshCommandWithConnection(manager, 'printf warning >&2')).isError).not.toBe(true);
     expect((await execSshCommandWithConnection(manager, 'printf recovery')).content).toEqual([{ type: 'text', text: 'recovery' }]);
     expect(manager.isConnected()).toBe(true);
   }, 30000);

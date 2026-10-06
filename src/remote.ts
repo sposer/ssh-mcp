@@ -237,7 +237,8 @@ export class RemoteSession {
         // Recovery keeps this task's identity and does not spend its connected execution deadline.
         const response = await this.control({ ...owner, stdoutOffset: task.stdoutOffset, stderrOffset: task.stderrOffset }, signal, undefined, undefined, deadline);
         if (response.phase === 'missing' || response.phase === 'unknown' || response.phase === 'cleaned') {
-          throw new Error(`Remote task ${task.id} has no recoverable completion record; command was not replayed`);
+          console.error(`Remote task ${task.id} has no recoverable completion record (${response.phase}); command was not replayed`);
+          throw new Error('Remote command completion could not be confirmed; command was not replayed');
         }
         const stdout = Buffer.from(response.stdout ?? '', 'base64');
         const stderr = Buffer.from(response.stderr ?? '', 'base64');

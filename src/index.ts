@@ -245,20 +245,18 @@ async function getSession(manager: SSHConnectionManager, signal?: AbortSignal): 
 }
 
 function toolResult(result: ExecutionResult) {
-  if (result.code !== 0 || result.stderr) {
-    throw new McpError(ErrorCode.InternalError, `Error (code ${result.code}):\n${result.stderr || result.stdout}`);
-  }
-  return { content: [{ type: 'text' as const, text: result.stdout }] };
+  // decision: return command exits as tool results; not protocol errors because exit status and both streams belong to the completed command.
+  const content: { type: 'text'; text: string }[] = [];
+  if (result.code !== 0) content.push({ type: 'text', text: `Exit code: ${result.code}` });
+  if (result.stdout) content.push({ type: 'text', text: result.stdout });
+  if (result.stderr) content.push({ type: 'text', text: `stderr:\n${result.stderr}` });
+  if (!content.length) content.push({ type: 'text', text: '' });
+  return { content, ...(result.code !== 0 ? { isError: true } : {}) };
 }
 
 async function execute(manager: SSHConnectionManager, command: string, options: { stdin?: string; sudo?: boolean; signal?: AbortSignal } = {}) {
-  try {
-    const session = await getSession(manager, options.signal);
-    return toolResult(await session.execute(command, runtimeConfig.timeout, options));
-  } catch (error) {
-    if (error instanceof McpError) throw error;
-    throw new McpError(ErrorCode.InternalError, error instanceof Error ? error.message : String(error));
-  }
+  const session = await getSession(manager, options.signal);
+  return toolResult(await session.execute(command, runtimeConfig.timeout, options));
 }
 
 const server = new McpServer({

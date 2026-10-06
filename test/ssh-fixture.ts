@@ -44,7 +44,8 @@ export async function startShellServer(options: {
   onConnection?: () => void;
   disconnect?: (response: string) => boolean;
 }) {
-  return startSshServer(client => {
+  const executions = new Set<Promise<void>>();
+  const server = await startSshServer(client => {
     options.onConnection?.();
     client.on('authentication', context => context.accept());
     client.on('ready', () => {
@@ -55,6 +56,9 @@ export async function startShellServer(options: {
           const child = process.platform === 'win32'
             ? spawn('cmd.exe', ['/s', '/c', info.command], { cwd: options.home, stdio: ['pipe', 'pipe', 'pipe'] })
             : spawn('sh', ['-c', info.command], { cwd: options.home, stdio: ['pipe', 'pipe', 'pipe'], env: { ...process.env, HOME: options.home } });
+          const closed = new Promise<void>(resolve => child.once('close', () => resolve()));
+          executions.add(closed);
+          void closed.then(() => executions.delete(closed));
           let disconnected = false;
           child.stdout.on('data', (data: Buffer) => {
             if (disconnected) return;
@@ -78,6 +82,14 @@ export async function startShellServer(options: {
       });
     });
   });
+  return {
+    ...server,
+    async close() {
+      // decision: await execution-process closure; not socket closure alone because Windows shells can still hold the temporary cwd.
+      await server.close();
+      await Promise.all(executions);
+    },
+  };
 }
 
 export function prepareLinuxSshFixture(container: string, username: string): void {
