@@ -30,9 +30,9 @@ function instance(root: string, prefix = '') {
   const base: ControlRequest = { action: 'init', instanceId: randomUUID(), stateDir: root, cleanupAge: 86400000 };
   return {
     base,
-    async control(action: ControlRequest['action'], fields: Partial<ControlRequest> = {}, stdin = ''): Promise<ControlResponse> {
+    async control(action: ControlRequest['action'], fields: Partial<ControlRequest> = {}, stdin = '', commandPrefix = prefix): Promise<ControlResponse> {
       const request = { ...base, ...fields, action };
-      const result = parseControlResponse((await shell(prefix + linuxControl(request).command, stdin)).stdout);
+      const result = parseControlResponse((await shell(commandPrefix + linuxControl(request).command, stdin)).stdout);
       if (result.phase === 'error') throw new Error(result.message);
       if (action === 'init') {
         base.directory = Buffer.from(result.directory!, 'base64').toString();
@@ -70,13 +70,32 @@ describe.skipIf(!available)('Linux remote task protocol', () => {
       const remainder = await owner.control('query', { taskId, stdoutOffset: first.length });
       expect(Buffer.concat([first, Buffer.from(remainder.stdout!, 'base64')])).toEqual(Buffer.from('中'.repeat(23000)));
       expect(Buffer.from(response.stderr!, 'base64').toString()).toBe('problem');
-      await owner.control('clean', { taskId });
+      const job = `${owner.base.directory}/${taskId}`;
+      const marker = `${root}/interrupt-rm-once`;
+      const bin = `${root}/bin`;
+      const realRm = (await shell('command -v rm')).stdout.toString().trim();
+      await shell(`mkdir -p '${bin}'; cat > '${bin}/rm' <<'STUB'
+#!/bin/sh
+if [ "$1" = "-rf" ] && [ "$2" = "$SSH_MCP_TEST_RM_TARGET" ] && [ -f "$SSH_MCP_TEST_RM_MARKER" ]; then
+  "$SSH_MCP_TEST_REAL_RM" -f "$SSH_MCP_TEST_RM_MARKER"
+  exit 1
+fi
+exec "$SSH_MCP_TEST_REAL_RM" "$@"
+STUB
+chmod +x '${bin}/rm'; touch '${marker}'`);
+      const rmPrefix = `PATH='${bin}':"$PATH" SSH_MCP_TEST_RM_TARGET='${job}' SSH_MCP_TEST_RM_MARKER='${marker}' SSH_MCP_TEST_REAL_RM='${realRm}' `;
+      await owner.control('clean', { taskId }, '', rmPrefix);
+      await shell(`test -f '${job}/result' && test ! -e '${marker}'`);
+      await owner.control('clean', { taskId }, '', rmPrefix);
+      await shell(`test ! -d '${job}'`);
+      const receiptCount = await shell(`grep -Fxc '${taskId}' '${owner.base.directory}/receipts'`);
+      expect(Number(receiptCount.stdout.toString().trim())).toBe(1);
       expect((await owner.control('start', { taskId, command })).phase).toBe('cleaned');
-      expect((await shell(`test ! -d '${owner.base.directory}/${taskId}'; cat '${root}/counter'`)).stdout.toString()).toBe('x');
+      expect((await shell(`cat '${root}/counter'`)).stdout.toString()).toBe('x');
     } finally {
       await shell(`rm -rf '${root}'`);
     }
-  }, 20000);
+  }, 30000);
 
   it('does not execute partial stdin and delivers complete input on retry', async () => {
     const root = `/tmp/ssh-mcp-${randomUUID()}`;

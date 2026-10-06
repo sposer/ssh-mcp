@@ -125,7 +125,7 @@ case "$SSH_MCP_ACTION" in
     ;;
   clean)
     # decision: keep only task IDs until instance disposal; not erase the receipt with output because a delayed start can otherwise replay a successful command.
-    [ -f "$SSH_MCP_JOB/result" ] && printf '%s\n' "$SSH_MCP_TASK" >> "$SSH_MCP_OWNER/receipts"
+    [ -f "$SSH_MCP_JOB/result" ] && ! ssh_mcp_finished "$SSH_MCP_TASK" && printf '%s\n' "$SSH_MCP_TASK" >> "$SSH_MCP_OWNER/receipts"
     ssh_mcp_finished "$SSH_MCP_TASK" && rm -rf "$SSH_MCP_JOB"
     ssh_mcp_gc
     ssh_mcp_emit '{"phase":"cleaned"}'
