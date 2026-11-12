@@ -1,16 +1,10 @@
 # SSH MCP Server
 
-[![NPM Version](https://img.shields.io/npm/v/ssh-mcp)](https://www.npmjs.com/package/ssh-mcp)
-[![Downloads](https://img.shields.io/npm/dm/ssh-mcp)](https://www.npmjs.com/package/ssh-mcp)
-[![License](https://img.shields.io/github/license/tufantunc/ssh-mcp)](./LICENSE)
-[![GitHub Stars](https://img.shields.io/github/stars/tufantunc/ssh-mcp?style=social)](https://github.com/tufantunc/ssh-mcp/stargazers)
-[![GitHub Forks](https://img.shields.io/github/forks/tufantunc/ssh-mcp?style=social)](https://github.com/tufantunc/ssh-mcp/forks)
-[![Build Status](https://github.com/tufantunc/ssh-mcp/actions/workflows/publish.yml/badge.svg)](https://github.com/tufantunc/ssh-mcp/actions)
-[![GitHub issues](https://img.shields.io/github/issues/tufantunc/ssh-mcp)](https://github.com/tufantunc/ssh-mcp/issues)
-
-[![Trust Score](https://archestra.ai/mcp-catalog/api/badge/quality/tufantunc/ssh-mcp)](https://archestra.ai/mcp-catalog/tufantunc__ssh-mcp)
+[Source](https://git.heue.top/Craft/ssh-mcp) · [MIT License](./LICENSE)
 
 **SSH MCP Server** is a local Model Context Protocol (MCP) server that exposes SSH control for Linux and Windows systems, enabling LLMs and other MCP clients to execute shell commands securely via SSH.
+
+This fork is distributed as `@craft/ssh-mcp` through Gitea Registry. It is based on [tufantunc/ssh-mcp](https://github.com/tufantunc/ssh-mcp).
 
 ## Contents
 
@@ -19,14 +13,16 @@
 - [Installation](#installation)
 - [Client Setup](#client-setup)
 - [Recovery and Remote State](#recovery-and-remote-state)
+- [Development](#development)
 - [Testing](#testing)
+- [Publishing](#publishing)
 - [Disclaimer](#disclaimer)
 - [Support](#support)
 
 ## Quick Start
 
 - [Install](#installation) SSH MCP Server
-- [Configure](#configuration) SSH MCP Server
+- [Configure](#client-setup) SSH MCP Server
 - [Set up](#client-setup) your MCP Client (e.g. Claude Desktop, Cursor, etc)
 - Execute remote shell commands on your Linux or Windows server via natural language
 
@@ -61,21 +57,32 @@ Both tools use the startup timeout and maximum command length documented in [Cli
 
 ## Installation
 
-Bun 1.3 or newer is required for dependency management and execution.
+Bun 1.3 or newer is required for dependency management and execution. Normal use runs the published package; no repository clone, local build, or `cwd` setting is required.
 
-1. **Clone the repository:**
-   ```bash
-   git clone https://github.com/tufantunc/ssh-mcp.git
-   cd ssh-mcp
-   ```
-2. **Install dependencies:**
-   ```bash
-   bun install
-   ```
-3. **Run the server:**
-   ```bash
-   bun run start -- --host=example.com --user=automation --key=/path/to/private/key
-   ```
+### Registry access
+
+Configure the `@craft` scope in your **user-level** `.npmrc` (`~/.npmrc`, or `%USERPROFILE%\.npmrc` on Windows):
+
+```ini
+@craft:registry=https://git.heue.top/api/packages/Craft/npm/
+//git.heue.top/api/packages/Craft/npm/:_authToken=${GITEA_PACKAGE_TOKEN}
+```
+
+The registry URL is `https://git.heue.top/api/packages/Craft/npm/`. Keep the default registry at npmjs: public dependencies still come from npmjs, so do not replace the default `registry` setting with the Gitea URL. The repository's [`.npmrc`](.npmrc) provides the same scoped configuration for source development and CI; package consumers need their own user-level configuration.
+
+When package access requires authentication, create a Gitea personal access token with `read:package` for an account with read access to the package. Supply it as `GITEA_PACKAGE_TOKEN` in the environment of the shell or MCP client launching `bunx`; keep the variable reference in `.npmrc`, not a literal token. For anonymous package access, omit the `_authToken` line.
+
+Package access follows the owning Gitea user or organization (`Craft`), not the visibility of a linked repository. The package can be associated with the `ssh-mcp` repository after its first publication; that association does not define package permissions.
+
+### Run the package
+
+```bash
+bunx --bun --package @craft/ssh-mcp@latest ssh-mcp --host=example.com --user=automation --key=/path/to/private/key
+```
+
+The package name is `@craft/ssh-mcp`; its executable remains `ssh-mcp`, backed by `build/index.js`. Add the current [startup flags](#client-setup) after `ssh-mcp`.
+
+`@latest` checks the registry when the server starts. Restart the MCP server to pick up an upgrade; a running server does not update itself. Replace `@latest` with a published fixed version for reproducible use or rollback.
 
 ## Client Setup
 
@@ -102,6 +109,8 @@ Configuration is read once when the server starts. Explicit CLI settings take pr
 
 Prefer environment injection for passwords. Password arguments can be exposed through process listings and shell history. Environment variables reduce that exposure, but they are not a secret store and remain plaintext if written directly into an MCP client configuration file.
 
+Complete [registry access](#registry-access) first. These examples use standard MCP client configuration and inherit `GITEA_PACKAGE_TOKEN` from the MCP client's environment when registry authentication is needed.
+
 The following configuration inherits `SSH_MCP_HOST`, `SSH_MCP_USER`, and the selected authentication variables from the environment of the MCP client process:
 
 ```json
@@ -109,7 +118,7 @@ The following configuration inherits `SSH_MCP_HOST`, `SSH_MCP_USER`, and the sel
   "mcpServers": {
     "ssh-mcp": {
       "command": "bunx",
-      "args": ["--bun", "ssh-mcp"]
+      "args": ["--bun", "--package", "@craft/ssh-mcp@latest", "ssh-mcp"]
     }
   }
 }
@@ -124,6 +133,8 @@ Key-based configuration can also remain explicit without placing a password in p
       "command": "bunx",
       "args": [
         "--bun",
+        "--package",
+        "@craft/ssh-mcp@latest",
         "ssh-mcp",
         "--host=example.com",
         "--user=automation",
@@ -134,6 +145,60 @@ Key-based configuration can also remain explicit without placing a password in p
 }
 ```
 
+### ohmo
+
+Configure [registry access](#registry-access), then insert this entry in ohmo's MCP server map:
+
+```json
+{
+  "ssh-example": {
+    "type": "stdio",
+    "command": "bunx",
+    "args": [
+      "--bun",
+      "--package",
+      "@craft/ssh-mcp@latest",
+      "ssh-mcp",
+      "--host=example.com",
+      "--port=2222",
+      "--user=automation",
+      "--maxChars=0"
+    ],
+    "credentials": [
+      {
+        "auth_source": "gitea_packages_read",
+        "target": "env",
+        "key": "GITEA_PACKAGE_TOKEN",
+        "prefix": ""
+      },
+      {
+        "auth_source": "ssh_example_password",
+        "target": "env",
+        "key": "SSH_MCP_PASSWORD",
+        "prefix": ""
+      },
+      {
+        "auth_source": "ssh_example_password",
+        "target": "env",
+        "key": "SSH_MCP_SUDO_PASSWORD",
+        "prefix": ""
+      }
+    ]
+  }
+}
+```
+
+`credentials` is an ohmo-specific feature, not a generic MCP configuration field. It injects stored credentials into the launched process's environment. The source names above are synthetic: reuse your existing SSH authentication sources instead of creating duplicates. This example uses the same password source for SSH and sudo; select a separate source when sudo uses a different password. Include the Gitea credential according to [registry access](#registry-access).
+
+If the required sources do not already exist, create them interactively:
+
+```sh
+ohmo auth login --source gitea_packages_read
+ohmo auth login --source ssh_example_password
+```
+
+The Gitea source holds the read token described above; the SSH source holds the SSH/sudo password. Neither value belongs in the JSON. `--port=2222` and `--maxChars=0` are optional: omit them to use port 22 and the default command-length limit. No local clone, build path, or `cwd` is needed.
+
 ### Claude Code
 
 You can add this MCP server to Claude Code using the `claude mcp add` command. This is the recommended method for Claude Code.
@@ -143,19 +208,19 @@ You can add this MCP server to Claude Code using the `claude mcp add` command. T
 Launch Claude Code with the required `SSH_MCP_*` variables in its environment, then register the server without credential arguments:
 
 ```bash
-claude mcp add --transport stdio ssh-mcp -- bunx --bun ssh-mcp
+claude mcp add --transport stdio ssh-mcp -- bunx --bun --package @craft/ssh-mcp@latest ssh-mcp
 ```
 
 **With SSH Key Authentication:**
 
 ```bash
-claude mcp add --transport stdio ssh-mcp -- bunx --bun ssh-mcp --host=example.com --user=root --key=/path/to/private/key
+claude mcp add --transport stdio ssh-mcp -- bunx --bun --package @craft/ssh-mcp@latest ssh-mcp --host=example.com --user=root --key=/path/to/private/key
 ```
 
 **With Custom Timeout and No Character Limit:**
 
 ```bash
-claude mcp add --transport stdio ssh-mcp -- bunx --bun ssh-mcp --host=example.com --user=root --key=/path/to/private/key --timeout=120000 --maxChars=none
+claude mcp add --transport stdio ssh-mcp -- bunx --bun --package @craft/ssh-mcp@latest ssh-mcp --host=example.com --user=root --key=/path/to/private/key --timeout=120000 --maxChars=none
 ```
 
 For password, sudo, or su authentication, prefer `SSH_MCP_PASSWORD`, `SSH_MCP_SUDO_PASSWORD`, and `SSH_MCP_SU_PASSWORD` instead of command-line values.
@@ -166,23 +231,23 @@ You can specify the scope when adding the server:
 
 - **Local scope** (default): For personal use in the current project
   ```bash
-  claude mcp add --transport stdio ssh-mcp --scope local -- bunx --bun ssh-mcp
+  claude mcp add --transport stdio ssh-mcp --scope local -- bunx --bun --package @craft/ssh-mcp@latest ssh-mcp
   ```
 
 - **Project scope**: Share the server definition with your team. Do not place credentials in the shared `.mcp.json` file.
   ```bash
-  claude mcp add --transport stdio ssh-mcp --scope project -- bunx --bun ssh-mcp
+  claude mcp add --transport stdio ssh-mcp --scope project -- bunx --bun --package @craft/ssh-mcp@latest ssh-mcp
   ```
 
 - **User scope**: Available across all your projects
   ```bash
-  claude mcp add --transport stdio ssh-mcp --scope user -- bunx --bun ssh-mcp
+  claude mcp add --transport stdio ssh-mcp --scope user -- bunx --bun --package @craft/ssh-mcp@latest ssh-mcp
   ```
 
 
 **Verify Installation:**
 
-After adding the server, restart Claude Code and ask Cascade to execute a command:
+After adding the server, restart Claude Code and ask it to execute a command:
 ```
 "Can you run 'ls -la' on the remote server?"
 ```
@@ -215,6 +280,24 @@ Heartbeats protect live instances. Initialization and completed-task cleanup opp
 - On systemd hosts, the launcher uses a transient system scope when already authorized, or an already-lingering user scope. It preserves cwd, environment and stdin and never enables lingering or modifies logind settings. Without an available independent manager, native detached processes remain subject to the host's logout cleanup policy. If that policy terminates a worker, the completion record is uncertain and the command is not replayed.
 - Windows requires Windows PowerShell 5.1 or newer, local CIM `Win32_Process.Create` access and native cross-session mutex support for the SSH account. An independent CIM monitor runs the configured OpenSSH default shell and retains output outside the SSH channel. No scheduled task, service, extra port or global shell setting is installed. Control data travels through stdin, avoiding cmd's 8191-character control-command limit; the business shell and process environment retain their own native limits.
 
+## Development
+
+Clone the current source repository and install the locked dependencies:
+
+```sh
+git clone https://git.heue.top/Craft/ssh-mcp.git
+cd ssh-mcp
+bun install --frozen-lockfile
+```
+
+Use the same [registry configuration](#registry-access) for source work. Run the existing source entrypoint with the normal CLI flags:
+
+```sh
+bun run start -- --host=example.com --user=automation --key=/path/to/private/key
+```
+
+See [Testing](#testing) for the validation scripts and [AGENTS.md](./AGENTS.md) for project development conventions.
+
 ## Testing
 
 Run the Bun-native checks:
@@ -245,6 +328,24 @@ You can use the [MCP Inspector](https://modelcontextprotocol.io/docs/tools/inspe
 ```sh
 bun run inspect
 ```
+
+## Publishing
+
+The single [CI workflow](.github/workflows/ci.yml) validates and publishes this fork. Its Linux `test` job runs the SSH integration checks, and its `windows` job runs native Windows tests. Pull requests only validate. The `publish` job needs both jobs to pass and runs only for pushes to `main`; there is no separate release workflow.
+
+### Prerequisites
+
+- Gitea Registry must accept npm packages under the `Craft` owner. Package permissions follow [registry access](#registry-access).
+- Set the repository CI secret `GITEA_PACKAGE_TOKEN` to a Gitea personal access token with `write:package`. The token's account must also have actual write access to packages owned by `Craft`; the token scope alone does not grant owner access. The default `GITEA_TOKEN` is not used for package publishing.
+- Provide CI runners for the workflow's Linux and Windows jobs, including support for the Linux job's disposable SSH service. The same workflow can be used on Gitea Actions with compatible runners and Actions support; it uses the same workflow path and registry configuration.
+
+### Version and publication lifecycle
+
+The publish job installs dependencies with `bun install --frozen-lockfile`, then changes only its checkout's `package.json` version to `${baseVersion}-main.${github.run_id}.${github.run_attempt}`. `baseVersion` is the checked-in package version; for example, `1.5.0` with run ID `123` and attempt `1` becomes `1.5.0-main.123.1`.
+
+It then runs `bun publish --tag latest` using the repository [`.npmrc`](.npmrc) and the CI secret. Publishing invokes the existing `prepack` script to build `build/index.js`, publishes `@craft/ssh-mcp`, and updates the `latest` tag. The generated version stays in the publishing checkout: no version commit or Git tag is created, so there is no version-bump commit loop.
+
+Each `main` push whose validation and publication succeed leaves a package version in Gitea Registry. The workflow does not delete package versions automatically. Consumers can follow `@latest` or pin a published version as described in [Installation](#run-the-package).
 
 ## Disclaimer
 

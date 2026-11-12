@@ -62,3 +62,28 @@ jobs:
         run: bun run build
       - name: Native Windows and SSH protocol tests
         run: bun run test
+
+  publish:
+    needs: [test, windows]
+    if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: oven-sh/setup-bun@v2
+      - run: bun install --frozen-lockfile
+      # decision: generate versions only in the publishing checkout; not commit version bumps because those commits would retrigger the push workflow.
+      - name: Assign CI package version
+        env:
+          CI_RUN_ID: ${{ github.run_id }}
+          CI_RUN_ATTEMPT: ${{ github.run_attempt }}
+        run: |
+          bun -e '
+            const manifest = await Bun.file("package.json").json();
+            manifest.version += `-main.${process.env.CI_RUN_ID}.${process.env.CI_RUN_ATTEMPT}`;
+            await Bun.write("package.json", JSON.stringify(manifest, null, 2) + "\n");
+            console.log(`${manifest.name}@${manifest.version}`);
+          '
+      - name: Publish to Gitea Registry
+        env:
+          GITEA_PACKAGE_TOKEN: ${{ secrets.GITEA_PACKAGE_TOKEN }}
+        run: bun publish --tag latest
