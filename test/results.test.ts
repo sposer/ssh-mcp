@@ -3,9 +3,74 @@ import { mkdtemp, readFile, readdir, rm, writeFile } from 'fs/promises';
 import { tmpdir } from 'os';
 import { join } from 'path';
 import type { Client } from '@modelcontextprotocol/sdk/client/index.js';
+import { resolveRuntimeConfig } from '../src/index';
+import type { ExecutionResult } from '../src/remote';
 import { quoteShell } from '../src/protocol';
-import { startMcpServer } from './mcp-fixture';
+import { connectMcpServer, startMcpServer } from './mcp-fixture';
 import { startShellServer } from './ssh-fixture';
+import { nativeTests } from './setup';
+
+function text(result: Awaited<ReturnType<Client['callTool']>>): string[] {
+  return (result.content as { type: string; text: string }[]).map(content => content.text);
+}
+
+describe('MCP tool results', () => {
+  let client: Client;
+  let outcome: ExecutionResult;
+
+  beforeEach(async () => {
+    outcome = { stdout: '', stderr: '', code: 0 };
+    client = await connectMcpServer(resolveRuntimeConfig({}, {}), async () => outcome);
+  });
+  afterEach(async () => { await client?.close(); });
+
+  it('keeps execution identity out of the tool arguments', async () => {
+    const { tools } = await client.listTools();
+    expect(tools.map(tool => tool.name).sort()).toEqual(['exec', 'sudo-exec']);
+    for (const tool of tools) {
+      expect(Object.keys(tool.inputSchema.properties!).sort()).toEqual(['command', 'description']);
+      expect(tool.inputSchema.required).toEqual(['command']);
+    }
+  });
+
+  it('returns stdout verbatim without deduplicating lines or stripping terminal data', async () => {
+    outcome.stdout = '  中\nsame\nsame\n\u001b[31mred\u001b[0m\n\n';
+    const result = await client.callTool({ name: 'exec', arguments: { command: 'output' } });
+    expect(result.isError).not.toBe(true);
+    expect(text(result)).toEqual([outcome.stdout]);
+  });
+
+  it('preserves both streams without treating a successful warning as a failed command', async () => {
+    outcome = { stdout: 'completed\n', stderr: 'warning\n', code: 0 };
+    const result = await client.callTool({ name: 'exec', arguments: { command: 'warning' } });
+    expect(result.isError).not.toBe(true);
+    const content = text(result);
+    expect(content).toHaveLength(2);
+    expect(content[0]).toBe(outcome.stdout);
+    expect(content[1].endsWith(outcome.stderr)).toBe(true);
+  });
+
+  it('reports a nonzero exit with both streams and permits the next command', async () => {
+    outcome = { stdout: 'partial result\n', stderr: 'failure detail\n', code: 7 };
+    const result = await client.callTool({ name: 'exec', arguments: { command: 'failure' } });
+    expect(result.isError).toBe(true);
+    const content = text(result);
+    expect(content).toHaveLength(3);
+    expect(content[0]).toMatch(/\b7\b/);
+    expect(content[1]).toBe(outcome.stdout);
+    expect(content[2].endsWith(outcome.stderr)).toBe(true);
+    outcome = { stdout: 'next', stderr: '', code: 0 };
+    const next = await client.callTool({ name: 'exec', arguments: { command: 'next' } });
+    expect(next.isError).not.toBe(true);
+    expect(text(next)).toEqual(['next']);
+  });
+
+  it('returns a successful empty result when neither stream has output', async () => {
+    const result = await client.callTool({ name: 'exec', arguments: { command: 'silent' } });
+    expect(result.isError).not.toBe(true);
+    expect(text(result)).toEqual(['']);
+  });
+});
 
 function powershell(script: string): string {
   return `powershell.exe -NoLogo -NoProfile -NonInteractive -EncodedCommand ${Buffer.from(script, 'utf16le').toString('base64')}`;
@@ -17,11 +82,7 @@ function outputCommand(stdout: string, stderr = '', code = 0): string {
   return powershell(`[Console]::OutputEncoding=[Text.UTF8Encoding]::new($false); [Console]::Out.Write(${literal(stdout)}); [Console]::Error.Write(${literal(stderr)}); exit ${code}`);
 }
 
-function text(result: Awaited<ReturnType<Client['callTool']>>): string[] {
-  return (result.content as { type: string; text: string }[]).map(content => content.text);
-}
-
-describe('MCP tool results', () => {
+describe.skipIf(!nativeTests)('native SSH to MCP result integration', () => {
   let home: string;
   let server: Awaited<ReturnType<typeof startShellServer>>;
   let client: Client;
@@ -34,50 +95,20 @@ describe('MCP tool results', () => {
       '--timeout=60000', '--maxChars=none', `--stateDir=${join(home, 'tasks')}`,
     ]);
   });
-
   afterEach(async () => {
-    await client?.close();
-    await server?.close();
-    if (home) await rm(home, { recursive: true, force: true });
-  });
-
-  it('keeps execution identity out of the tool arguments', async () => {
-    const { tools } = await client.listTools();
-    expect(tools.map(tool => tool.name).sort()).toEqual(['exec', 'sudo-exec']);
-    for (const tool of tools) {
-      expect(Object.keys(tool.inputSchema.properties!).sort()).toEqual(['command', 'description']);
-      expect(tool.inputSchema.required).toEqual(['command']);
+    try {
+      await client?.close();
+    } finally {
+      await server?.close();
+      if (home) await rm(home, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 });
     }
   });
 
-  it('returns stdout verbatim without deduplicating lines or stripping terminal data', async () => {
-    const stdout = '  中\nsame\nsame\n\u001b[31mred\u001b[0m\n\n';
-    const result = await client.callTool({ name: 'exec', arguments: { command: outputCommand(stdout) } });
-    expect(result.isError).not.toBe(true);
-    expect(text(result)).toEqual([stdout]);
-  }, 30000);
-
-  it('preserves both streams without treating a successful warning as a failed command', async () => {
-    const stdout = 'completed\n';
-    const stderr = 'warning\n';
-    const result = await client.callTool({ name: 'exec', arguments: { command: outputCommand(stdout, stderr) } });
-    expect(result.isError).not.toBe(true);
-    const content = text(result);
-    expect(content).toHaveLength(2);
-    expect(content[0]).toBe(stdout);
-    expect(content[1].endsWith(stderr)).toBe(true);
-  }, 30000);
-
-  it('reports a nonzero exit with both streams and permits the next command', async () => {
-    const stdout = 'partial result\n';
-    const stderr = 'failure detail\n';
-    const result = await client.callTool({ name: 'exec', arguments: { command: outputCommand(stdout, stderr, 7) } });
+  it('carries a real failed command through stdio with both streams and a usable next command', async () => {
+    const result = await client.callTool({ name: 'exec', arguments: { command: outputCommand('  中\nsame\nsame\n', 'failure\n', 7) } });
     expect(result.isError).toBe(true);
-    const content = text(result);
-    expect(content).toHaveLength(3);
-    expect(content[0]).toMatch(/\b7\b/);
-    expect(content[1]).toBe(stdout);
-    expect(content[2].endsWith(stderr)).toBe(true);
+    expect(text(result)[1]).toBe('  中\nsame\nsame\n');
+    expect(text(result)[2].endsWith('failure\n')).toBe(true);
     const next = await client.callTool({ name: 'exec', arguments: { command: outputCommand('next') } });
     expect(next.isError).not.toBe(true);
     expect(text(next)).toEqual(['next']);

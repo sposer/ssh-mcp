@@ -48,7 +48,7 @@ jobs:
           SSH_USER: test
           SSH_PASSWORD: secret
           SSH_MCP_TEST_CONTAINER: ${{ job.services.sshd.id }}
-        run: bun run test
+        run: bun run test:native
 
   windows:
     runs-on: windows-latest
@@ -61,7 +61,7 @@ jobs:
       - name: Build
         run: bun run build
       - name: Native Windows and SSH protocol tests
-        run: bun run test
+        run: bun run test:native
 
   publish:
     needs: [test, windows]

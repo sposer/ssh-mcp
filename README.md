@@ -308,7 +308,15 @@ bun run build
 bun test
 ```
 
-Native Windows tests run on Windows. Linux file-protocol tests run locally on Linux or through an explicitly selected Docker container. Live SSH tests need `SSH_HOST`, `SSH_PORT`, `SSH_USER` and `SSH_PASSWORD`; tests that prepare su/sudo authentication run only with `SSH_MCP_TEST_CONTAINER` and modify only that disposable container. Do not point that variable at a production container.
+The default suite tests configuration, shared MCP tool registration and results through the SDK's in-memory transport, and SSH transport behavior against an in-process ssh2 fixture. It does not spawn subprocesses or local shells.
+
+Run the process and native-controller integration suite explicitly:
+
+```sh
+bun run test:native
+```
+
+This includes the default suite plus real stdio startup, command execution, recovery and cleanup. Native Windows tests run on Windows through cmd, PowerShell and CIM without console windows. Linux file-protocol tests run locally on Linux or through an explicitly selected Docker container. Live SSH tests require a disposable target selected with `SSH_MCP_TEST_CONTAINER`, `SSH_HOST`, `SSH_PORT`, `SSH_USER` and `SSH_PASSWORD`; su/sudo preparation modifies only that container. Do not select a production container.
 
 To exercise the Linux integration path with a disposable LinuxServer OpenSSH container, prepare its native PTY utility and select it explicitly:
 
@@ -316,12 +324,12 @@ To exercise the Linux integration path with a disposable LinuxServer OpenSSH con
 TEST_CONTAINER=ssh-mcp-test
 TEST_PORT=2222
 docker exec "$TEST_CONTAINER" apk add --no-cache util-linux-misc
-SSH_MCP_TEST_CONTAINER="$TEST_CONTAINER" SSH_HOST=127.0.0.1 SSH_PORT="$TEST_PORT" SSH_USER=test SSH_PASSWORD=secret bun test
+SSH_MCP_TEST_CONTAINER="$TEST_CONTAINER" SSH_HOST=127.0.0.1 SSH_PORT="$TEST_PORT" SSH_USER=test SSH_PASSWORD=secret bun run test:native
 ```
 
 Set `TEST_CONTAINER` and `TEST_PORT` to the container and mapped port you created.
 
-The CI workflow owns its Linux SSH service and runs native Windows recovery tests separately. Linux socket-loss tests use real OpenSSH. Local Windows recovery tests use native CIM workers behind an ssh2 server and cmd entrypoint; they do not substitute for an actual Windows OpenSSH server's session/job-object integration test. The systemd adapter's argv and runner behavior are tested at the native manager boundary; full logind logout testing needs a systemd host.
+Both CI platform jobs run `test:native`; the Linux job owns its disposable SSH service, and the Windows job covers native recovery. Linux socket-loss tests use real OpenSSH. Local Windows recovery tests use native CIM workers behind an ssh2 server and cmd entrypoint; they do not substitute for an actual Windows OpenSSH server's session/job-object integration test. The systemd adapter's argv and runner behavior are tested at the native manager boundary; full logind logout testing needs a systemd host.
 
 You can use the [MCP Inspector](https://modelcontextprotocol.io/docs/tools/inspector) for visual debugging of this MCP Server:
 

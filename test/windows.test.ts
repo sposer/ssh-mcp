@@ -1,16 +1,18 @@
 import { spawn } from 'child_process';
 import { randomUUID } from 'crypto';
-import { mkdir, readFile, rm, writeFile, utimes } from 'fs/promises';
+import { mkdir, readFile, readdir, rm, writeFile, utimes } from 'fs/promises';
 import { join } from 'path';
 import { describe, expect, it } from 'bun:test';
 import { setTimeout as delay } from 'timers/promises';
 import { windowsControl } from '../src/windows';
 import { parseControlResponse, type ControlRequest, type ControlResponse } from '../src/protocol';
+import { nativeTests } from './setup';
+import { waitForWindowsTaskProcesses } from './ssh-fixture';
 
 async function control(request: ControlRequest, input: string | Buffer = '', environment?: NodeJS.ProcessEnv): Promise<ControlResponse> {
   const invocation = windowsControl(request, input);
   // Exercise cmd, the OpenSSH default, rather than bypass its command-line boundary.
-  const child = spawn('cmd.exe', ['/s', '/c', invocation.command], { stdio: ['pipe', 'pipe', 'pipe'], env: environment });
+  const child = spawn('cmd.exe', ['/s', '/c', invocation.command], { stdio: ['pipe', 'pipe', 'pipe'], windowsHide: true, env: environment });
   const stdout: Buffer[] = [];
   const stderr: Buffer[] = [];
   child.stdout.on('data', data => stdout.push(data));
@@ -30,7 +32,24 @@ async function instance(root: string | undefined, age = 3600000, environment?: N
   request.generation = response.generation;
   return {
     request,
-    invoke: (action: ControlRequest['action'], fields: Partial<ControlRequest> = {}, input: string | Buffer = '') => control({ ...request, ...fields, action }, input, environment),
+    async invoke(action: ControlRequest['action'], fields: Partial<ControlRequest> = {}, input: string | Buffer = '') {
+      if (action === 'stop') {
+        const entries = await readdir(request.directory!, { withFileTypes: true }).catch(error => {
+          if ((error as NodeJS.ErrnoException).code === 'ENOENT') return [];
+          throw error;
+        });
+        const claims: string[] = [];
+        for (const entry of entries.filter(entry => entry.isDirectory())) {
+          const claim = await readFile(join(request.directory!, entry.name, 'claim.json'), 'utf8').catch(error => {
+            if ((error as NodeJS.ErrnoException).code === 'ENOENT') return undefined;
+            throw error;
+          });
+          if (claim) claims.push(claim);
+        }
+        await waitForWindowsTaskProcesses(claims);
+      }
+      return control({ ...request, ...fields, action }, input, environment);
+    },
   };
 }
 
@@ -48,7 +67,11 @@ async function collect(owner: Awaited<ReturnType<typeof instance>>, taskId: stri
     const nextOut = Buffer.from(response.stdout ?? '', 'base64');
     const nextErr = Buffer.from(response.stderr ?? '', 'base64');
     stdout.push(nextOut); stderr.push(nextErr); out += nextOut.length; err += nextErr.length;
-    if (response.phase === 'finished' && out >= response.stdoutSize! && err >= response.stderrSize!) return { code: response.code, stdout: Buffer.concat(stdout), stderr: Buffer.concat(stderr) };
+    if (response.phase === 'finished' && out >= response.stdoutSize! && err >= response.stderrSize!) {
+      const claim = await readFile(join(owner.request.directory!, taskId, 'claim.json'), 'utf8');
+      await waitForWindowsTaskProcesses([claim]);
+      return { code: response.code, stdout: Buffer.concat(stdout), stderr: Buffer.concat(stderr) };
+    }
     if (response.phase === 'unknown' || response.phase === 'missing') {
       const diagnostic = await readFile(join(owner.request.directory!, taskId, 'error'), 'utf8').catch(() => '');
       throw new Error(`Task entered ${response.phase}: ${diagnostic}`);
@@ -59,7 +82,7 @@ async function collect(owner: Awaited<ReturnType<typeof instance>>, taskId: stri
 }
 
 describe('Windows task controller', () => {
-  it.skipIf(process.platform !== 'win32')('resolves default and configured task roots against the remote home', async () => {
+  it.skipIf(!nativeTests || process.platform !== 'win32')('resolves default and configured task roots against the remote home', async () => {
     const home = join(process.cwd(), '.ohmo', `test-windows-${randomUUID()}`);
     const environment = { ...process.env, USERPROFILE: home };
     await mkdir(home, { recursive: true });
@@ -76,7 +99,7 @@ describe('Windows task controller', () => {
         }
       }
     } finally {
-      await rm(home, { recursive: true, force: true });
+      await rm(home, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 });
     }
   }, 30000);
 
@@ -85,7 +108,38 @@ describe('Windows task controller', () => {
     expect(windowsControl(request).command.length).toBeLessThan(8191);
   });
 
-  it.skipIf(process.platform !== 'win32')('claims once, preserves bytes and exit status, rejects partial input, and cleans without allowing replay', async () => {
+  it.skipIf(!nativeTests || process.platform !== 'win32')('runs the detached CIM monitor and its business shell without consoles', async () => {
+    const root = join(process.cwd(), '.ohmo', `test-windows-${randomUUID()}`);
+    const owner = await instance(root);
+    const taskId = `0000000001-${randomUUID()}`;
+    try {
+      const command = powershell(`
+$ProgressPreference = 'SilentlyContinue'
+Add-Type -TypeDefinition 'using System; using System.Runtime.InteropServices; public static class NativeConsole { [DllImport("kernel32.dll")] public static extern IntPtr GetConsoleWindow(); [DllImport("kernel32.dll")] public static extern bool FreeConsole(); [DllImport("kernel32.dll", SetLastError=true)] public static extern bool AttachConsole(uint pid); }'
+$businessConsole = [NativeConsole]::GetConsoleWindow().ToInt64()
+$claim = Get-Content -LiteralPath ${literal(join(owner.request.directory!, taskId, 'claim.json'))} -Raw | ConvertFrom-Json
+[void][NativeConsole]::FreeConsole()
+$attached = [NativeConsole]::AttachConsole([uint32]$claim.monitor.pid)
+$attachError = [Runtime.InteropServices.Marshal]::GetLastWin32Error()
+if (-not $attached -and $attachError -ne 6) { throw ('AttachConsole failed: ' + $attachError) }
+$monitorConsole = [NativeConsole]::GetConsoleWindow().ToInt64()
+if ($attached) { [void][NativeConsole]::FreeConsole() }
+[IO.File]::WriteAllText(${literal(join(root, 'console.json'))}, (ConvertTo-Json -Compress @{ businessConsole = $businessConsole; monitorConsole = $monitorConsole }))
+`);
+      await owner.invoke('start', { taskId, command, mode: 'exec', inputLength: 0 });
+      const result = await collect(owner, taskId);
+      expect(result.code).toBe(0);
+      expect(result.stderr).toEqual(Buffer.alloc(0));
+      // Inspect only this task's console handles; a hidden console window still has a nonzero handle.
+      expect(JSON.parse(await readFile(join(root, 'console.json'), 'utf8'))).toEqual({ businessConsole: 0, monitorConsole: 0 });
+      await owner.invoke('clean', { taskId });
+    } finally {
+      await owner.invoke('stop');
+      await rm(root, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 });
+    }
+  }, 30000);
+
+  it.skipIf(!nativeTests || process.platform !== 'win32')('claims once, preserves bytes and exit status, rejects partial input, and cleans without allowing replay', async () => {
     const root = join(process.cwd(), '.ohmo', `test-windows-${randomUUID()}`);
     const tasks = join(root, 'tasks');
     await mkdir(root, { recursive: true });
@@ -117,11 +171,11 @@ describe('Windows task controller', () => {
       await owner.invoke('clean', { taskId: inputId });
     } finally {
       await owner?.invoke('stop');
-      await rm(root, { recursive: true, force: true });
+      await rm(root, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 });
     }
   }, 90000);
 
-  it.skipIf(process.platform !== 'win32')('does not dispatch an unclaimed task from an earlier boot', async () => {
+  it.skipIf(!nativeTests || process.platform !== 'win32')('does not dispatch an unclaimed task from an earlier boot', async () => {
     const root = join(process.cwd(), '.ohmo', `test-windows-${randomUUID()}`);
     const owner = await instance(root);
     const taskId = `0000000001-${randomUUID()}`;
@@ -138,11 +192,11 @@ describe('Windows task controller', () => {
       await expect(readFile(effect)).rejects.toThrow();
     } finally {
       await owner.invoke('stop');
-      await rm(root, { recursive: true, force: true });
+      await rm(root, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 });
     }
   }, 30000);
 
-  it.skipIf(process.platform !== 'win32')('collects the actual result when the business command closes stdin early', async () => {
+  it.skipIf(!nativeTests || process.platform !== 'win32')('collects the actual result when the business command closes stdin early', async () => {
     const root = join(process.cwd(), '.ohmo', `test-windows-${randomUUID()}`);
     const owner = await instance(root);
     const taskId = `0000000001-${randomUUID()}`;
@@ -154,11 +208,11 @@ describe('Windows task controller', () => {
       await owner.invoke('clean', { taskId });
     } finally {
       await owner.invoke('stop');
-      await rm(root, { recursive: true, force: true });
+      await rm(root, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 });
     }
   }, 30000);
 
-  it.skipIf(process.platform !== 'win32')('honors each instance retention lease and protects a live child when its monitor dies', async () => {
+  it.skipIf(!nativeTests || process.platform !== 'win32')('honors each instance retention lease and protects a live child when its monitor dies', async () => {
     const root = join(process.cwd(), '.ohmo', `test-windows-${randomUUID()}`);
     await mkdir(root, { recursive: true });
     const tasks = join(root, 'tasks');
@@ -166,12 +220,13 @@ describe('Windows task controller', () => {
     let collector: Awaited<ReturnType<typeof instance>> | undefined;
     const taskId = `0000000001-${randomUUID()}`;
     const marker = join(root, 'done');
+    const gate = join(root, 'release');
     try {
       const recent = new Date(Date.now() - 2000);
       await utimes(join(owner.request.directory!, 'lease'), recent, recent);
       collector = await instance(tasks, 1000);
       expect((await owner.invoke('heartbeat')).phase).toBe('ready');
-      await owner.invoke('start', { taskId, mode: 'exec', inputLength: 0, command: powershell(`Start-Sleep -Seconds 8; [IO.File]::WriteAllText(${literal(marker)}, 'done')`) });
+      await owner.invoke('start', { taskId, mode: 'exec', inputLength: 0, command: powershell(`while (-not [IO.File]::Exists(${literal(gate)})) { Start-Sleep -Milliseconds 50 }; [IO.File]::WriteAllText(${literal(marker)}, 'done')`) });
       const claimPath = join(owner.request.directory!, taskId, 'claim.json');
       let claim: any;
       const end = Date.now() + 15000;
@@ -180,22 +235,27 @@ describe('Windows task controller', () => {
         await delay(100);
       }
       if (!claim?.child) throw new Error('Business process identity was not published');
-      const stop = spawn('powershell.exe', ['-NoProfile', '-Command', `Stop-Process -Id ${claim.monitor.pid} -Force`]);
+      const stop = spawn('powershell.exe', ['-NoProfile', '-Command', `Stop-Process -Id ${claim.monitor.pid} -Force`], { windowsHide: true });
       await new Promise<void>(resolve => stop.once('close', () => resolve()));
       await utimes(join(owner.request.directory!, 'lease'), new Date(0), new Date(0));
       await collector.invoke('init');
       expect((await owner.invoke('query', { taskId })).phase).toBe('running');
-      await delay(9000);
+      await writeFile(gate, '');
+      const completed = Date.now() + 15000;
+      while ((await owner.invoke('query', { taskId })).phase !== 'unknown') {
+        if (Date.now() >= completed) throw new Error('Business process did not exit after monitor loss');
+        await delay(50);
+      }
       expect(await readFile(marker, 'utf8')).toBe('done');
-      expect((await owner.invoke('query', { taskId })).phase).toBe('unknown');
       await utimes(join(owner.request.directory!, 'lease'), new Date(0), new Date(0));
       await collector.invoke('init');
       expect((await owner.invoke('heartbeat')).phase).toBe('missing');
       expect((await collector.invoke('heartbeat')).phase).toBe('ready');
     } finally {
+      await writeFile(gate, '');
       await owner.invoke('stop');
       await collector?.invoke('stop');
-      await rm(root, { recursive: true, force: true });
+      await rm(root, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 });
     }
   }, 90000);
 });

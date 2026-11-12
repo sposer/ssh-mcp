@@ -20,9 +20,9 @@
 - 使用 Bun 1.3 或更新版本；依赖和脚本以 `package.json`、`bun.lock` 为准
 - 安装依赖使用 `bun install --frozen-lockfile`
 - TypeScript 启用严格检查，遵循相邻代码风格；项目没有配置格式化或 lint 脚本
-- 先运行行为所有者的测试，例如 `bun test ./test/config.test.ts ./test/windows.test.ts`
-- 交付代码变更前运行 `bun run typecheck`、`bun run build` 和 `bun test`
-- 原生 Windows 控制器测试需要 Windows；Linux 控制器测试在 Linux 或显式选择的 Docker 测试容器内运行
+- 默认 `bun test` 只运行进程内测试，不启动子进程或本机 shell；先运行行为所有者的测试，例如 `bun test ./test/config.test.ts ./test/results.test.ts`
+- 交付代码变更前运行 `bun run typecheck`、`bun run build` 和 `bun test`；修改进程、控制器或真实执行链路时还须运行 `bun run test:native`，可附加测试文件路径限定范围
+- `test:native` 启用真实 stdio、shell、CIM 和恢复测试，CI 两个平台均执行；原生 Windows 测试需要 Windows，Linux 控制器在 Linux 或显式选择的 Docker 测试容器内运行
 - 真实 SSH、su/sudo 测试的准备步骤和环境变量由 [README 的 Testing 节](README.md#testing) 维护。只使用隔离测试目标，不把认证准备指向真实业务账户或生产容器
 - `bunfig.toml` 加载 `test/setup.ts`，测试导入服务入口时不会直接启动 CLI；子进程 fixture 单独启用测试服务
 

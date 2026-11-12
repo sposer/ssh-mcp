@@ -4,10 +4,11 @@ import { tmpdir } from 'os';
 import { join } from 'path';
 import { describe, expect, it } from 'bun:test';
 import { startShellServer } from './ssh-fixture';
+import { nativeTests } from './setup';
 
 const testServerPath = join(process.cwd(), 'src', 'index.ts');
 
-describe('MCP server connection lifecycle', () => {
+describe.skipIf(!nativeTests)('MCP server connection lifecycle', () => {
   it('shares one manager across concurrent cold-start tool calls and removes its idle instance on EOF', async () => {
     const home = await mkdtemp(join(tmpdir(), 'ssh-mcp-connection-'));
     const privateKeyPath = join(home, 'id_rsa');
@@ -18,8 +19,8 @@ describe('MCP server connection lifecycle', () => {
     const child = spawn(process.execPath, [
       testServerPath, '--host=127.0.0.1', `--port=${sshServer.port}`, '--user=test',
       `--key=${privateKeyPath}`, '--timeout=60000', `--stateDir=${stateDir}`,
-    ], { stdio: ['pipe', 'pipe', 'pipe'], env: { ...process.env, SSH_MCP_TEST: '1' } });
-    const exited = new Promise<number | null>(resolve => child.once('exit', resolve));
+    ], { stdio: ['pipe', 'pipe', 'pipe'], windowsHide: true, env: { ...process.env, SSH_MCP_TEST: '1' } });
+    const closed = new Promise<number | null>(resolve => child.once('close', resolve));
     try {
       const responses = await new Promise<any[]>((resolve, reject) => {
         const expectedResponses = 5;
@@ -63,12 +64,13 @@ describe('MCP server connection lifecycle', () => {
       expect(responses.every(response => response.error === undefined && response.result?.isError !== true)).toBe(true);
       expect(connectionCount).toBe(1);
       child.stdin.end();
-      expect(await exited).toBe(0);
+      expect(await closed).toBe(0);
       expect((await readdir(stateDir, { withFileTypes: true })).filter(entry => entry.isDirectory())).toHaveLength(0);
     } finally {
-      if (child.exitCode === null) { child.kill(); await exited; }
+      if (child.exitCode === null) child.kill();
+      await closed;
       await sshServer.close();
-      await rm(home, { recursive: true, force: true });
+      await rm(home, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 });
     }
   }, 90000);
 });

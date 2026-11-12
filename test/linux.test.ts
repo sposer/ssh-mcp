@@ -3,14 +3,15 @@ import { randomUUID } from 'crypto';
 import { describe, expect, it } from 'bun:test';
 import { linuxControl } from '../src/linux';
 import { parseControlResponse, type ControlRequest, type ControlResponse } from '../src/protocol';
+import { nativeTests } from './setup';
 
 const container = process.env.SSH_MCP_TEST_CONTAINER;
-const available = process.platform === 'linux' || Boolean(container);
+const available = nativeTests && (process.platform === 'linux' || Boolean(container));
 
 async function shell(command: string, stdin = ''): Promise<{ stdout: Buffer; code: number }> {
   const child = container
-    ? spawn('docker', ['exec', '-i', container, 'sh', '-c', command], { stdio: ['pipe', 'pipe', 'pipe'] })
-    : spawn('sh', ['-c', command], { stdio: ['pipe', 'pipe', 'pipe'] });
+    ? spawn('docker', ['exec', '-i', container, 'sh', '-c', command], { stdio: ['pipe', 'pipe', 'pipe'], windowsHide: true })
+    : spawn('sh', ['-c', command], { stdio: ['pipe', 'pipe', 'pipe'], windowsHide: true });
   const output: Buffer[] = [];
   const errors: Buffer[] = [];
   child.stdout.on('data', data => output.push(data));

@@ -1,45 +1,41 @@
 import { describe, expect, it } from 'bun:test';
-import { mkdtemp, rm } from 'fs/promises';
-import { tmpdir } from 'os';
-import { join } from 'path';
-import { startShellServer } from './ssh-fixture';
-import { startMcpServer } from './mcp-fixture';
+import { McpError } from '@modelcontextprotocol/sdk/types.js';
+import { parseArgv, resolveRuntimeConfig, sanitizeCommand } from '../src/index';
+import { connectMcpServer } from './mcp-fixture';
 
-async function callExec(command: string, maxChars?: string) {
-  const home = await mkdtemp(join(tmpdir(), 'ssh-mcp-max-chars-'));
-  const server = await startShellServer({ home });
-  let client: Awaited<ReturnType<typeof startMcpServer>> | undefined;
-  try {
-    const args = [`--host=127.0.0.1`, `--port=${server.port}`, '--user=test', '--password=test', `--stateDir=${join(home, 'tasks')}`];
-    if (maxChars !== undefined) args.push(`--maxChars=${maxChars}`);
-    client = await startMcpServer(args);
-    return await client.callTool({ name: 'exec', arguments: { command } });
-  } finally {
-    await client?.close();
-    await server.close();
-    await rm(home, { recursive: true, force: true });
+describe('command validation', () => {
+  it('trims commands and accepts the configured boundary', () => {
+    expect(sanitizeCommand('  echo hello  ', 10)).toBe('echo hello');
+    expect(sanitizeCommand('x'.repeat(1000), 1000)).toBe('x'.repeat(1000));
+  });
+
+  it('rejects empty and non-string commands', () => {
+    for (const command of ['', '   ', null, undefined, 123]) {
+      expect(() => sanitizeCommand(command as string, 1000)).toThrow(McpError);
+    }
+  });
+
+  for (const [value, limit] of [
+    [undefined, 1000], ['50', 50], ['none', Infinity], ['0', Infinity], ['-1', Infinity], ['invalid', 1000],
+  ] as const) {
+    it(`applies maxChars=${value ?? 'default'} to both MCP tools before execution`, async () => {
+      const config = resolveRuntimeConfig(parseArgv(value === undefined ? [] : [`--maxChars=${value}`]), {});
+      expect(config.maxChars).toBe(limit);
+      const executed: string[] = [];
+      const client = await connectMcpServer(config, async command => {
+        executed.push(command);
+        return { stdout: 'completed', stderr: '', code: 0 };
+      });
+      try {
+        const command = 'x'.repeat(Number.isFinite(limit) ? limit + 1 : 1100);
+        for (const name of ['exec', 'sudo-exec']) {
+          const result = await client.callTool({ name, arguments: { command } });
+          expect(result.isError === true).toBe(Number.isFinite(limit));
+        }
+        expect(executed).toEqual(Number.isFinite(limit) ? [] : [command, command]);
+      } finally {
+        await client.close();
+      }
+    });
   }
-}
-
-describe('maxChars CLI configuration', () => {
-  it('rejects commands over the default 1000-character limit', async () => {
-    expect((await callExec('echo ' + 'x'.repeat(1000))).isError).toBe(true);
-  }, 30000);
-
-  it('respects a custom positive limit', async () => {
-    expect((await callExec('echo ' + 'x'.repeat(50), '50')).isError).toBe(true);
-  }, 30000);
-
-  for (const maxChars of ['none', '0']) {
-    it(`executes a command beyond the default limit with maxChars=${maxChars}`, async () => {
-      const value = 'x'.repeat(1100);
-      const result = await callExec('echo ' + value, maxChars);
-      expect(result.isError).not.toBe(true);
-      expect(result.content).toEqual([{ type: 'text', text: value + (process.platform === 'win32' ? '\r\n' : '\n') }]);
-    }, 30000);
-  }
-
-  it('falls back to the default limit for invalid values', async () => {
-    expect((await callExec('echo ' + 'x'.repeat(1000), 'invalid')).isError).toBe(true);
-  }, 30000);
 });

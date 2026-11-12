@@ -169,7 +169,7 @@ if (isCliEnabled) {
 }
 
 // Command sanitization and validation
-export function sanitizeCommand(command: string): string {
+export function sanitizeCommand(command: string, maxChars: number): string {
   if (typeof command !== 'string') {
     throw new McpError(ErrorCode.InvalidParams, 'Command must be a string');
   }
@@ -180,10 +180,10 @@ export function sanitizeCommand(command: string): string {
   }
 
   // Length check
-  if (Number.isFinite(runtimeConfig.maxChars) && trimmedCommand.length > runtimeConfig.maxChars) {
+  if (Number.isFinite(maxChars) && trimmedCommand.length > maxChars) {
     throw new McpError(
       ErrorCode.InvalidParams,
-      `Command is too long (max ${runtimeConfig.maxChars} characters)`
+      `Command is too long (max ${maxChars} characters)`
     );
   }
 
@@ -256,57 +256,61 @@ function toolResult(result: ExecutionResult) {
 
 async function execute(manager: SSHConnectionManager, command: string, options: { stdin?: string; sudo?: boolean; signal?: AbortSignal } = {}) {
   const session = await getSession(manager, options.signal);
-  return toolResult(await session.execute(command, runtimeConfig.timeout, options));
+  return session.execute(command, runtimeConfig.timeout, options);
 }
 
-const server = new McpServer({
-  name: 'SSH MCP Server',
-  version: '1.5.0',
-  capabilities: {
-    resources: {},
-    tools: {},
-  },
-});
+export function createServer(
+  config: RuntimeConfig,
+  run: (command: string, options: { sudo?: boolean; signal: AbortSignal }) => Promise<ExecutionResult>,
+): McpServer {
+  // decision: register tools once against an execution boundary; not launch SSH for protocol-only tests because command execution has its own native coverage.
+  const server = new McpServer({
+    name: 'SSH MCP Server',
+    version: '1.5.0',
+    capabilities: {
+      resources: {},
+      tools: {},
+    },
+  });
 
-server.tool(
-  "exec",
-  "Execute a shell command on the remote SSH server and return the output.",
-  {
-    command: z.string().describe("Shell command to execute on the remote SSH server"),
-    description: z.string().optional().describe("Optional description of what this command will do"),
-  },
-  async ({ command, description }, extra) => {
-    const sanitizedCommand = sanitizeCommand(command);
-    const manager = await getConnectionManager();
-    const commandWithDescription = description
-      ? `${sanitizedCommand} # ${description.replace(/#/g, '\\#')}`
-      : sanitizedCommand;
-    return execute(manager, commandWithDescription, { signal: AbortSignal.any([lifetime.signal, extra.signal]) });
-  }
-);
-
-// Expose sudo-exec tool unless explicitly disabled
-if (!runtimeConfig.disableSudo) {
   server.tool(
-    "sudo-exec",
-    "Execute a shell command on the remote SSH server using sudo. Will use sudo password if provided, otherwise assumes passwordless sudo.",
+    "exec",
+    "Execute a shell command on the remote SSH server and return the output.",
     {
-      command: z.string().describe("Shell command to execute with sudo on the remote SSH server"),
+      command: z.string().describe("Shell command to execute on the remote SSH server"),
       description: z.string().optional().describe("Optional description of what this command will do"),
     },
     async ({ command, description }, extra) => {
-      const sanitizedCommand = sanitizeCommand(command);
-      const manager = await getConnectionManager();
+      const sanitizedCommand = sanitizeCommand(command, config.maxChars);
       const commandWithDescription = description
         ? `${sanitizedCommand} # ${description.replace(/#/g, '\\#')}`
         : sanitizedCommand;
-      return execute(manager, commandWithDescription, { sudo: true, signal: AbortSignal.any([lifetime.signal, extra.signal]) });
+      return toolResult(await run(commandWithDescription, { signal: extra.signal }));
     }
   );
+
+  if (!config.disableSudo) {
+    server.tool(
+      "sudo-exec",
+      "Execute a shell command on the remote SSH server using sudo. Will use sudo password if provided, otherwise assumes passwordless sudo.",
+      {
+        command: z.string().describe("Shell command to execute with sudo on the remote SSH server"),
+        description: z.string().optional().describe("Optional description of what this command will do"),
+      },
+      async ({ command, description }, extra) => {
+        const sanitizedCommand = sanitizeCommand(command, config.maxChars);
+        const commandWithDescription = description
+          ? `${sanitizedCommand} # ${description.replace(/#/g, '\\#')}`
+          : sanitizedCommand;
+        return toolResult(await run(commandWithDescription, { sudo: true, signal: extra.signal }));
+      }
+    );
+  }
+  return server;
 }
 
 export async function execSshCommandWithConnection(manager: SSHConnectionManager, command: string, stdin?: string) {
-  return execute(manager, command, { stdin });
+  return toolResult(await execute(manager, command, { stdin }));
 }
 
 export async function execSshCommand(sshConfig: SSHConfig, command: string, stdin?: string) {
@@ -320,6 +324,10 @@ export async function execSshCommand(sshConfig: SSHConfig, command: string, stdi
 }
 
 async function main() {
+  const server = createServer(runtimeConfig, async (command, options) => {
+    const manager = await getConnectionManager();
+    return execute(manager, command, { ...options, signal: AbortSignal.any([lifetime.signal, options.signal]) });
+  });
   const transport = new StdioServerTransport();
   await server.connect(transport);
   console.error("SSH MCP Server running on stdio");

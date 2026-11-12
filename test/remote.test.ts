@@ -8,6 +8,7 @@ import { SSHConnectionManager } from '../src/connection';
 import { RemoteSession } from '../src/remote';
 import { quoteShell } from '../src/protocol';
 import { prepareLinuxSshFixture, startShellServer } from './ssh-fixture';
+import { nativeTests } from './setup';
 
 function nativeCommand(counter: string): string {
   if (process.platform !== 'win32') return `printf x >> ${quoteShell(counter)}; printf before; sleep 1; printf after`;
@@ -15,7 +16,7 @@ function nativeCommand(counter: string): string {
   return `powershell.exe -NoProfile -EncodedCommand ${Buffer.from(script, 'utf16le').toString('base64')}`;
 }
 
-const liveLinux = Boolean(process.env.SSH_MCP_TEST_CONTAINER);
+const liveLinux = nativeTests && Boolean(process.env.SSH_MCP_TEST_CONTAINER);
 const liveConfig = {
   host: process.env.SSH_HOST || '127.0.0.1',
   port: Number(process.env.SSH_PORT || 2222),
@@ -33,7 +34,7 @@ async function waitForCleanup(manager: SSHConnectionManager, directory: string):
   throw new Error('Abandoned task files were not collected after completion');
 }
 
-describe('RemoteSession execution recovery', () => {
+describe.skipIf(!nativeTests)('RemoteSession execution recovery', () => {
   beforeAll(() => {
     if (liveLinux) prepareLinuxSshFixture(process.env.SSH_MCP_TEST_CONTAINER!, liveConfig.username);
   });
@@ -66,7 +67,7 @@ describe('RemoteSession execution recovery', () => {
       await session.dispose();
       manager.close();
       await server.close();
-      await rm(home, { recursive: true, force: true });
+      await rm(home, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 });
     }
   }, 60000);
 
@@ -80,7 +81,8 @@ describe('RemoteSession execution recovery', () => {
     try {
       await session.execute(nativeCommand(counter), 30000);
       const previous = session.instanceId;
-      await rm(join(stateDir, previous), { recursive: true });
+      await server.waitForIdle();
+      await rm(join(stateDir, previous), { recursive: true, maxRetries: 5, retryDelay: 50 });
       expect(await session.execute(nativeCommand(counter), 30000)).toEqual({ stdout: 'beforeafter', stderr: '', code: 0 });
       expect(session.instanceId).not.toBe(previous);
       expect(await readFile(counter, 'utf8')).toBe('xx');
@@ -88,7 +90,7 @@ describe('RemoteSession execution recovery', () => {
       await session.dispose();
       manager.close();
       await server.close();
-      await rm(home, { recursive: true, force: true });
+      await rm(home, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 });
     }
   }, 60000);
 

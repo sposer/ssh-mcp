@@ -1,7 +1,8 @@
 import { afterEach, beforeEach, describe, expect, it } from 'bun:test';
 import { SSHConnectionManager, execSshCommandWithConnection } from '../src/index';
+import { nativeTests } from './setup';
 
-const liveLinux = Boolean(process.env.SSH_MCP_TEST_CONTAINER);
+const liveLinux = nativeTests && Boolean(process.env.SSH_MCP_TEST_CONTAINER);
 const config = {
   host: process.env.SSH_HOST || '127.0.0.1',
   port: Number(process.env.SSH_PORT || 2222),
@@ -31,7 +32,7 @@ describe.skipIf(!liveLinux)('persistent execution public API', () => {
     expect(manager.isConnected()).toBe(true);
   }, 30000);
 
-  it('uses a new task instance when the caller explicitly closes and reopens its manager', async () => {
+  it('permits execution after the caller explicitly closes and reopens its manager', async () => {
     await execSshCommandWithConnection(manager, 'printf first');
     manager.close();
     expect((await execSshCommandWithConnection(manager, 'printf reopened')).content).toEqual([{ type: 'text', text: 'reopened' }]);

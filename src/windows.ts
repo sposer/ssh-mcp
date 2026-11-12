@@ -141,8 +141,10 @@ function Start-Monitor($Request, [string]$Directory, [string]$Job) {
   }
   $context.input = [Convert]::ToBase64String([byte[]]$global:InputBytes)
   $environment.Add('SSH_MCP_RUNNER=' + (ConvertTo-Json -InputObject $context -Compress -Depth 6))
+  # decision: create the detached monitor without a console; not hide its window after creation because that still permits a visible flash.
+  # CREATE_BREAKAWAY_FROM_JOB | CREATE_UNICODE_ENVIRONMENT | CREATE_NO_WINDOW
   $startup = New-CimInstance -ClassName Win32_ProcessStartup -ClientOnly -Property @{
-    CreateFlags = [uint32]0x01000400; EnvironmentVariables = [string[]]$environment.ToArray()
+    CreateFlags = [uint32]0x09000400; EnvironmentVariables = [string[]]$environment.ToArray()
   }
   $powershell = (Get-Process -Id $PID).Path
   $created = Invoke-CimMethod -ClassName Win32_Process -MethodName Create -Arguments @{
