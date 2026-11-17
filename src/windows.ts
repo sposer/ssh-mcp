@@ -188,8 +188,9 @@ function Run-Task {
       $option = if ($shell.DefaultShellCommandOption) { $shell.DefaultShellCommandOption } else { '/c' }
       $start.Arguments = $option + ' ' + $command.command
     }
-    $stdout = [IO.File]::Open((Join-Path $job 'stdout'), 'Create', 'Write', 'ReadWrite')
-    $stderr = [IO.File]::Open((Join-Path $job 'stderr'), 'Create', 'Write', 'ReadWrite')
+    # decision: disable sink buffering; not add periodic flushes because CopyToAsync must publish small chunks without another polling loop.
+    $stdout = [IO.FileStream]::new((Join-Path $job 'stdout'), 'Create', 'Write', 'ReadWrite', 1)
+    $stderr = [IO.FileStream]::new((Join-Path $job 'stderr'), 'Create', 'Write', 'ReadWrite', 1)
     $process = [Diagnostics.Process]::new(); $process.StartInfo = $start
     [void]$process.Start(); $started = $true
     $claim.child = Get-Identity $process
@@ -267,11 +268,12 @@ function Run-Control {
         if ($phase -eq 'queued' -and [IO.File]::Exists((Join-Path $job 'error'))) { $response = @{ phase = 'error'; message = [IO.File]::ReadAllText((Join-Path $job 'error'), $Utf8) } }
       }
       'clean' {
-        if ([IO.File]::Exists((Join-Path $job 'result.json'))) {
-          # A receipt prevents a delayed submission from recreating a collected job.
+        if ([IO.File]::Exists((Join-Path $job 'result.json')) -or -not [IO.Directory]::Exists($job)) {
+          # A receipt prevents a delayed submission from recreating a retired job.
           if (-not (Test-Receipt $directory $request.taskId)) { [IO.File]::AppendAllText((Join-Path $directory 'receipts'), $request.taskId + [Environment]::NewLine, $Utf8) }
         }
-        if ((Test-Receipt $directory $request.taskId) -and [IO.Directory]::Exists($job)) { [IO.Directory]::Delete($job, $true) }
+        if (-not (Test-Receipt $directory $request.taskId)) { return @{ phase = 'retained' } }
+        if ([IO.Directory]::Exists($job)) { [IO.Directory]::Delete($job, $true) }
         $response = @{ phase = 'cleaned' }; $collect = $true
       }
       'stop' {

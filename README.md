@@ -34,7 +34,7 @@ This fork is distributed as `@craft/ssh-mcp` through Gitea Registry. It is based
 - Built and executed with Bun, TypeScript, and the official MCP SDK
 - Unlimited recovery of transient SSH transport failures with capped retry backoff
 - Resume the same remote task after reconnecting, without replaying an uncertain command
-- Configurable connected execution deadlines and automatic task-file cleanup
+- Short waits with resumable tasks, incremental output and automatic task-file cleanup
 
 ### Tools
 
@@ -42,18 +42,26 @@ This fork is distributed as `@craft/ssh-mcp` through Gitea Registry. It is based
   - **Parameters:**
     - `command` (required): Shell command to execute on the remote SSH server
     - `description` (optional): Optional description of what this command will do (appended as a comment)
+    - `waitMs` (optional): How long to wait for completion; defaults to `timeout`, with `0` waiting indefinitely
 
 - `sudo-exec`: Execute a shell command with sudo elevation
   - **Parameters:**
     - `command` (required): Shell command to execute as root using sudo
     - `description` (optional): Optional description of what this command will do (appended as a comment)
+    - `waitMs` (optional): How long to wait for completion; defaults to `timeout`, with `0` waiting indefinitely
   - **Notes:**
     - Requires `sudoPassword` configuration for password-protected sudo
     - Can be disabled with `--disableSudo` or `SSH_MCP_DISABLE_SUDO=true`
     - For persistent root access, configure `suPassword` instead to establish a root shell
     - The tool is not registered when sudo support is disabled
 
-Both tools use the startup timeout and maximum command length documented in [Client Setup](#client-setup). Set `--maxChars=none`, `--maxChars=0`, or `SSH_MCP_MAX_CHARS=none` to remove the default 1000-character command limit. Host shell limits still apply. A timeout or MCP cancellation stops waiting, not the remote command. See [Recovery and Remote State](#recovery-and-remote-state) for retry, cleanup and completion semantics.
+- `wait`: Continue either tool's task without running the command again
+  - `taskId` (required): The handle returned by a running task
+  - `waitMs` (optional): The same waiting window used by the execution tools
+
+If a waiting window ends before completion, the result is successful and starts with `Running; next: wait({"taskId":"…"})`, followed by any new stdout and stderr. `structuredContent` contains only `status: "running"` and `taskId`. Call `wait` until the command finishes; do not repeat `exec` or `sudo-exec`. Each response contains only output not returned previously, and completion uses the normal exit-code result.
+
+Command length and default wait settings are documented in [Client Setup](#client-setup). Set `--maxChars=none`, `--maxChars=0`, or `SSH_MCP_MAX_CHARS=none` to remove the default 1000-character command limit. Host shell limits still apply. See [Recovery and Remote State](#recovery-and-remote-state) for task retention, cancellation and cleanup.
 
 ## Installation
 
@@ -99,11 +107,12 @@ Startup configuration can be provided through command-line arguments or environm
 | Private key path | `--key` | `SSH_MCP_KEY` | None |
 | su password | `--suPassword` | `SSH_MCP_SU_PASSWORD` | None |
 | sudo password | `--sudoPassword` | `SSH_MCP_SUDO_PASSWORD` | None |
-| Command timeout | `--timeout` | `SSH_MCP_TIMEOUT` | `60000` |
+| Default wait window | `--timeout` | `SSH_MCP_TIMEOUT` | `10000` |
 | Maximum command length | `--maxChars` | `SSH_MCP_MAX_CHARS` | `1000` |
 | Disable `sudo-exec` | `--disableSudo` | `SSH_MCP_DISABLE_SUDO` | `false` |
 | Remote task root | `--stateDir` | `SSH_MCP_STATE_DIR` | `~/.local/ssh-mcp/tasks` |
 | Orphan retention | `--cleanupAge` | `SSH_MCP_CLEANUP_AGE` | `86400000` |
+| Uncollected task retention | `--resultAge` | `SSH_MCP_RESULT_AGE` | `86400000` |
 
 Configuration is read once when the server starts. Explicit CLI settings take precedence over the corresponding environment variables. Password and private key form one authentication group: specifying either one on the CLI prevents inherited environment authentication from being mixed into that selection. Empty environment values are ignored. `SSH_MCP_DISABLE_SUDO` accepts `1`, `true`, `0`, or `false`.
 
@@ -260,17 +269,19 @@ For more information about MCP in Claude Code, see the [official documentation](
 
 Transient failures such as `No response from server`, `ECONNRESET` and a lost SSH channel are retried without a count limit. Authentication failures and permanent name-resolution failures are returned instead. Completed commands return stdout unchanged and, when present, a separate text block labeled `stderr`. A nonzero exit adds the exit code and sets `isError`; stderr alone does not make a successful command fail. Output is not trimmed, deduplicated or summarized.
 
-Each tool call gets an internal task ID within an MCP-instance UUID. Neither identifier is a tool argument or command-result field; callers do not manage recovery handles. SSH reconnects retain that identity. The remote worker atomically claims the task before starting the business command. If a submission response is lost, retrying that ID recovers its state and byte-offset output rather than starting the command again. Repeated user tool calls are separate tasks, even when their command text is identical.
+Each `exec` or `sudo-exec` call creates a separate task, even when command text is identical. A running result exposes its `taskId` for `wait`; the MCP-instance UUID remains internal. SSH reconnects retain the same task identity. The remote worker atomically claims the task before starting the command, so a lost submission response can be retried without replaying the business command.
 
-`timeout` is in milliseconds. It limits connected control and polling time; failed transport attempts, retry backoff and connection recovery do not consume that budget. `0` disables the execution deadline. Initialization and su authentication precede the command deadline. The MCP client's own request deadline is independent and can still cancel its waiter. Cancellation and timeout leave a running command intact; while the MCP instance remains alive, it checks for completion and cleans the abandoned result without resubmitting it.
+`timeout` and per-call `waitMs` are milliseconds of wall-clock waiting, including initialization and SSH recovery. The default window is 10 seconds; `0` waits indefinitely. Reaching the window returns a continuation handle instead of an error and never terminates the remote command. The MCP client's own request deadline is independent: cancellation stops only that waiter and cannot guarantee delivery of a new handle. If a handle is already known, it remains usable through `wait`.
 
-This is not a transaction over arbitrary shell side effects. After a host reboot, a worker crash or loss of its task records, an uncertain task is reported without replay. Inspect the remote effects before issuing a new tool call. Restarting the local MCP process creates a new instance and does not resume previous requests.
+Idle tasks are not polled for output. `resultAge` is a positive millisecond retention window from the last wait; active waiters keep their task alive. After expiration, the handle is unavailable and the instance checks only for eventual completion and cleanup, without resubmitting or killing the command.
+
+This is not a transaction over arbitrary shell side effects. After a host reboot, a worker crash or loss of its task records, an uncertain task is reported without replay. Inspect the remote effects before issuing a new tool call. Handles belong to the running MCP process; restarting it creates a new instance and does not resume previous tasks.
 
 ### Host footprint and cleanup
 
 The task root is under the SSH account's home on both Linux and Windows. `stateDir` replaces that root and accepts an absolute path or `~/...`. Instances use separate UUID directories, with task directories beneath them; a new SSH connection does not invalidate another instance.
 
-After complete result collection, the command and stdout/stderr files are deleted immediately, including results with nonzero exit status. Only task IDs remain in the instance's lightweight receipt ledger, preventing a delayed submission from recreating a collected task. Normal MCP shutdown removes an idle instance. An unavailable SSH connection defers cleanup without changing the collected command result.
+After complete result collection, the handle is released and the command and stdout/stderr files are deleted, including results with nonzero exit status. Collected or expired, unstarted task IDs remain in the instance's lightweight receipt ledger, preventing delayed submissions from recreating retired tasks. Normal MCP shutdown removes an idle instance. An unavailable SSH connection defers cleanup without changing the collected command result.
 
 Heartbeats protect live instances. Initialization and completed-task cleanup opportunistically collect other instances whose own lease has expired and whose recorded processes are no longer alive. A short-retention client does not shorten a peer's retention. `cleanupAge` is in milliseconds; its default is 24 hours and `0` disables orphan collection. Running or indeterminate processes are retained rather than deleted. No background host cleanup service is installed, so orphan collection needs a later ssh-mcp operation.
 

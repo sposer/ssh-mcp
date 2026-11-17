@@ -175,6 +175,32 @@ if ($attached) { [void][NativeConsole]::FreeConsole() }
     }
   }, 90000);
 
+  it.skipIf(!nativeTests || process.platform !== 'win32')('retires missing tasks against late starts while retaining unfinished commands', async () => {
+    const root = join(process.cwd(), '.ohmo', `test-windows-${randomUUID()}`);
+    const owner = await instance(root);
+    const retiredId = `0000000001-${randomUUID()}`;
+    const runningId = `0000000002-${randomUUID()}`;
+    const gate = join(root, 'gate');
+    const effect = join(root, 'effect');
+    let running = false;
+    try {
+      expect((await owner.invoke('clean', { taskId: retiredId })).phase).toBe('cleaned');
+      expect((await owner.invoke('start', { taskId: retiredId, command: powershell(`[IO.File]::WriteAllText(${literal(effect)}, 'replay')`), inputLength: 0 })).phase).toBe('cleaned');
+      await expect(readFile(effect)).rejects.toThrow();
+      running = true;
+      await owner.invoke('start', { taskId: runningId, command: powershell(`$ProgressPreference='SilentlyContinue'; while (-not [IO.File]::Exists(${literal(gate)})) { Start-Sleep -Milliseconds 100 }; [Console]::Out.Write('done')`), inputLength: 0 });
+      expect((await owner.invoke('clean', { taskId: runningId })).phase).toBe('retained');
+      await writeFile(gate, '');
+      expect(await collect(owner, runningId)).toEqual({ stdout: Buffer.from('done'), stderr: Buffer.alloc(0), code: 0 });
+      expect((await owner.invoke('clean', { taskId: runningId })).phase).toBe('cleaned');
+      running = false;
+    } finally {
+      if (running) { await writeFile(gate, ''); await collect(owner, runningId); }
+      await owner.invoke('stop');
+      await rm(root, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 });
+    }
+  }, 30000);
+
   it.skipIf(!nativeTests || process.platform !== 'win32')('does not dispatch an unclaimed task from an earlier boot', async () => {
     const root = join(process.cwd(), '.ohmo', `test-windows-${randomUUID()}`);
     const owner = await instance(root);

@@ -2,13 +2,13 @@
 
 ## 项目与代码所有者
 
-这是通过 stdio 提供 `exec` 和 `sudo-exec` 的 MCP 服务，使用 SSH 控制远端 Linux 和 Windows。公开配置和恢复语义见 [README.md](README.md)。
+这是通过 stdio 提供 `exec`、`sudo-exec` 和 `wait` 的 MCP 服务，使用 SSH 控制远端 Linux 和 Windows。公开配置和恢复语义见 [README.md](README.md)。
 
 | 路径 | 职责 |
 | --- | --- |
 | `src/index.ts` | CLI 与环境配置、MCP 工具注册、命令校验和结果映射 |
 | `src/connection.ts` | SSH 连接生命周期、控制通道、传输错误分类和重连 |
-| `src/remote.ts` | 实例与任务身份、提交与轮询、执行期限、心跳和清理 |
+| `src/remote.ts` | 实例与任务身份、提交与续查、等待窗口、结果保留、心跳和清理 |
 | `src/protocol.ts` | 平台间共享的控制请求、响应和编码辅助 |
 | `src/linux.ts`、`src/linux/` | Linux 控制命令适配、原生 shell 控制器和独立任务进程 |
 | `src/windows.ts` | Windows PowerShell 控制器、stdin 控制信封和独立 CIM 任务进程 |
@@ -32,7 +32,8 @@
 - 跨平台共享行为同时更新 Linux、Windows、对应测试和 README，不新增平行实现或第二套配置语义
 - 重连恢复同一实例和任务身份；不能因提交响应丢失而重放业务命令。完成状态不确定时保留已有语义，不自动创建替代任务
 - 超时和取消只结束等待，不终止远端业务进程；清理仍由任务生命周期负责，不能把清理失败改成业务执行失败
-- 保留 stdout、stderr 和退出码，不裁剪、去重或概括命令输出；内部恢复标识不成为工具参数或结果字段
+- 保留 stdout、stderr 和退出码，不裁剪、去重或概括命令输出；跨次续查按字节增量读取，保留 UTF-8 字符边界
+- 等待窗口结束返回可供 `wait` 续查的任务句柄；实例标识保持内部使用，已领取或过期任务不能重放
 - Linux 使用原生 shell 工具，Windows 使用原生 PowerShell 和 CIM；修改控制器时验证实际 shell 入口，不仅检查生成字符串
 - 构建和打包沿用 `package.json` 的脚本，`prepack` 负责生成发布产物；不另建打包路径
 

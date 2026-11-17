@@ -124,9 +124,12 @@ case "$SSH_MCP_ACTION" in
     ssh_mcp_emit "{\"phase\":\"$SSH_MCP_PHASE\",\"code\":$SSH_MCP_CODE,\"stdoutSize\":$(ssh_mcp_size "$SSH_MCP_JOB/stdout"),\"stderrSize\":$(ssh_mcp_size "$SSH_MCP_JOB/stderr"),\"stdout\":\"$(ssh_mcp_chunk "$SSH_MCP_JOB/stdout" "$SSH_MCP_OUT_OFFSET")\",\"stderr\":\"$(ssh_mcp_chunk "$SSH_MCP_JOB/stderr" "$SSH_MCP_ERR_OFFSET")\"}"
     ;;
   clean)
-    # decision: keep only task IDs until instance disposal; not erase the receipt with output because a delayed start can otherwise replay a successful command.
-    [ -f "$SSH_MCP_JOB/result" ] && ! ssh_mcp_finished "$SSH_MCP_TASK" && printf '%s\n' "$SSH_MCP_TASK" >> "$SSH_MCP_OWNER/receipts"
-    ssh_mcp_finished "$SSH_MCP_TASK" && rm -rf "$SSH_MCP_JOB"
+    # decision: keep only task IDs until instance disposal; not erase the receipt with output because a delayed start can otherwise recreate a retired task.
+    if [ -f "$SSH_MCP_JOB/result" ] || [ ! -d "$SSH_MCP_JOB" ]; then
+      ssh_mcp_finished "$SSH_MCP_TASK" || printf '%s\n' "$SSH_MCP_TASK" >> "$SSH_MCP_OWNER/receipts"
+    fi
+    ssh_mcp_finished "$SSH_MCP_TASK" || { ssh_mcp_emit '{"phase":"retained"}'; exit 0; }
+    rm -rf "$SSH_MCP_JOB"
     ssh_mcp_gc
     ssh_mcp_emit '{"phase":"cleaned"}'
     ;;

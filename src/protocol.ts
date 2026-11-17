@@ -21,7 +21,7 @@ export interface ControlCommand {
 }
 
 export interface ControlResponse {
-  phase: 'ready' | 'queued' | 'running' | 'finished' | 'missing' | 'unknown' | 'cleaned' | 'stopped' | 'elevated' | 'input-needed' | 'error';
+  phase: 'ready' | 'queued' | 'running' | 'finished' | 'missing' | 'unknown' | 'cleaned' | 'retained' | 'stopped' | 'elevated' | 'input-needed' | 'error';
   directory?: string;
   generation?: string;
   code?: number;

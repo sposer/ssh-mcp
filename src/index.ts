@@ -6,12 +6,12 @@ import { z } from 'zod';
 import { StdioServerTransport } from '@modelcontextprotocol/sdk/server/stdio.js';
 import { readFile } from 'fs/promises';
 import { SSHConnectionManager, type SSHConfig } from './connection';
-import { RemoteSession, defaultCleanupAge, type ExecutionResult } from './remote';
+import { RemoteSession, defaultCleanupAge, defaultResultAge, type ExecutionOutcome } from './remote';
 
 export { SSHConnectionManager, type SSHConfig } from './connection';
 export { createSudoExecution, type SudoExecution } from './remote';
 
-type ConfigKey = 'host' | 'port' | 'user' | 'password' | 'key' | 'suPassword' | 'sudoPassword' | 'timeout' | 'maxChars' | 'disableSudo' | 'stateDir' | 'cleanupAge';
+type ConfigKey = 'host' | 'port' | 'user' | 'password' | 'key' | 'suPassword' | 'sudoPassword' | 'timeout' | 'maxChars' | 'disableSudo' | 'stateDir' | 'cleanupAge' | 'resultAge';
 type ArgumentConfig = Partial<Record<ConfigKey, string | null>>;
 
 export interface RuntimeConfig {
@@ -27,6 +27,7 @@ export interface RuntimeConfig {
   disableSudo: boolean;
   stateDir?: string;
   cleanupAge: number;
+  resultAge: number;
 }
 
 const environmentConfigNames = {
@@ -41,6 +42,7 @@ const environmentConfigNames = {
   maxChars: 'SSH_MCP_MAX_CHARS',
   stateDir: 'SSH_MCP_STATE_DIR',
   cleanupAge: 'SSH_MCP_CLEANUP_AGE',
+  resultAge: 'SSH_MCP_RESULT_AGE',
 } as const satisfies Record<Exclude<ConfigKey, 'disableSudo'>, string>;
 
 // Example usage: bun src/index.ts --host=1.2.3.4 --port=22 --user=root --key=path/to/key --timeout=5000 --disableSudo
@@ -132,11 +134,12 @@ export function resolveRuntimeConfig(argumentsConfig: ArgumentConfig, environmen
     key,
     suPassword: nonEmptyString(argumentOrEnvironmentValue(argumentsConfig, environment, 'suPassword')),
     sudoPassword: nonEmptyString(argumentOrEnvironmentValue(argumentsConfig, environment, 'sudoPassword')),
-    timeout: parseInteger(timeoutValue, 60000),
+    timeout: parseInteger(timeoutValue, 10000),
     maxChars: parseMaxChars(argumentOrEnvironmentValue(argumentsConfig, environment, 'maxChars')),
     disableSudo: resolveDisableSudo(argumentsConfig, environment),
     stateDir: nonEmptyString(argumentOrEnvironmentValue(argumentsConfig, environment, 'stateDir')),
     cleanupAge: parseInteger(argumentOrEnvironmentValue(argumentsConfig, environment, 'cleanupAge'), defaultCleanupAge),
+    resultAge: parseInteger(argumentOrEnvironmentValue(argumentsConfig, environment, 'resultAge'), defaultResultAge),
   };
 }
 
@@ -147,11 +150,14 @@ export function validateConfig(config: RuntimeConfig): void {
   if (isNaN(config.port) || config.port < 1 || config.port > 65535) {
     errors.push('Invalid --port or SSH_MCP_PORT');
   }
-  if (isNaN(config.timeout) || config.timeout < 0) {
+  if (!Number.isSafeInteger(config.timeout) || config.timeout < 0 || config.timeout > 2147483647) {
     errors.push('Invalid --timeout or SSH_MCP_TIMEOUT');
   }
   if (isNaN(config.cleanupAge) || config.cleanupAge < 0) {
     errors.push('Invalid --cleanupAge or SSH_MCP_CLEANUP_AGE');
+  }
+  if (!Number.isSafeInteger(config.resultAge) || config.resultAge <= 0) {
+    errors.push('Invalid --resultAge or SSH_MCP_RESULT_AGE');
   }
   if (errors.length > 0) {
     throw new Error('Configuration error:\n' + errors.join('\n'));
@@ -234,34 +240,33 @@ async function getConnectionManager(): Promise<SSHConnectionManager> {
   return connectionManagerPromise;
 }
 
-async function getSession(manager: SSHConnectionManager, signal?: AbortSignal): Promise<RemoteSession> {
-  await manager.ensureConnected(signal);
+function getSession(manager: SSHConnectionManager): RemoteSession {
   let session = sessions.get(manager);
   if (!session || session.isClosed()) {
-    session = new RemoteSession(manager, { stateDir: runtimeConfig.stateDir, cleanupAge: runtimeConfig.cleanupAge });
+    session = new RemoteSession(manager, { stateDir: runtimeConfig.stateDir, cleanupAge: runtimeConfig.cleanupAge, resultAge: runtimeConfig.resultAge });
     sessions.set(manager, session);
   }
   return session;
 }
 
-function toolResult(result: ExecutionResult) {
+function toolResult(result: ExecutionOutcome) {
   // decision: return command exits as tool results; not protocol errors because exit status and both streams belong to the completed command.
   const content: { type: 'text'; text: string }[] = [];
-  if (result.code !== 0) content.push({ type: 'text', text: `Exit code: ${result.code}` });
+  const running = 'status' in result;
+  if (running) content.push({ type: 'text', text: `Running; next: wait(${JSON.stringify({ taskId: result.taskId })})` });
+  else if (result.code !== 0) content.push({ type: 'text', text: `Exit code: ${result.code}` });
   if (result.stdout) content.push({ type: 'text', text: result.stdout });
   if (result.stderr) content.push({ type: 'text', text: `stderr:\n${result.stderr}` });
   if (!content.length) content.push({ type: 'text', text: '' });
-  return { content, ...(result.code !== 0 ? { isError: true } : {}) };
-}
-
-async function execute(manager: SSHConnectionManager, command: string, options: { stdin?: string; sudo?: boolean; signal?: AbortSignal } = {}) {
-  const session = await getSession(manager, options.signal);
-  return session.execute(command, runtimeConfig.timeout, options);
+  return {
+    content,
+    ...(running ? { structuredContent: { status: result.status, taskId: result.taskId } } : result.code !== 0 ? { isError: true } : {}),
+  };
 }
 
 export function createServer(
   config: RuntimeConfig,
-  run: (command: string, options: { sudo?: boolean; signal: AbortSignal }) => Promise<ExecutionResult>,
+  execution: Pick<RemoteSession, 'execute' | 'wait'>,
 ): McpServer {
   // decision: register tools once against an execution boundary; not launch SSH for protocol-only tests because command execution has its own native coverage.
   const server = new McpServer({
@@ -273,44 +278,61 @@ export function createServer(
     },
   });
 
+  // decision: expose continuation as ordinary tools; not MCP Tasks because it would require client capability negotiation for this existing execution workflow.
+  // revisit when supported clients negotiate Tasks consistently.
+  const waitMs = z.number().int().min(0).max(2147483647).optional().describe("Wait in milliseconds; defaults to the server timeout. 0 waits until completion.");
+
   server.tool(
     "exec",
-    "Execute a shell command on the remote SSH server and return the output.",
+    "Execute a remote shell command. If still running, use wait with the returned taskId; do not resubmit the command.",
     {
       command: z.string().describe("Shell command to execute on the remote SSH server"),
       description: z.string().optional().describe("Optional description of what this command will do"),
+      waitMs,
     },
-    async ({ command, description }, extra) => {
+    async ({ command, description, waitMs }, extra) => {
       const sanitizedCommand = sanitizeCommand(command, config.maxChars);
       const commandWithDescription = description
         ? `${sanitizedCommand} # ${description.replace(/#/g, '\\#')}`
         : sanitizedCommand;
-      return toolResult(await run(commandWithDescription, { signal: extra.signal }));
+      return toolResult(await execution.execute(commandWithDescription, waitMs ?? config.timeout, { signal: extra.signal }));
     }
   );
 
   if (!config.disableSudo) {
     server.tool(
       "sudo-exec",
-      "Execute a shell command on the remote SSH server using sudo. Will use sudo password if provided, otherwise assumes passwordless sudo.",
+      "Execute a remote shell command using sudo, with the configured password or passwordless sudo. Continue a running task with wait; do not resubmit.",
       {
         command: z.string().describe("Shell command to execute with sudo on the remote SSH server"),
         description: z.string().optional().describe("Optional description of what this command will do"),
+        waitMs,
       },
-      async ({ command, description }, extra) => {
+      async ({ command, description, waitMs }, extra) => {
         const sanitizedCommand = sanitizeCommand(command, config.maxChars);
         const commandWithDescription = description
           ? `${sanitizedCommand} # ${description.replace(/#/g, '\\#')}`
           : sanitizedCommand;
-        return toolResult(await run(commandWithDescription, { sudo: true, signal: extra.signal }));
+        return toolResult(await execution.execute(commandWithDescription, waitMs ?? config.timeout, { sudo: true, signal: extra.signal }));
       }
     );
   }
+  server.tool(
+    'wait',
+    'Continue an exec or sudo-exec task and return new output. Repeat wait while running; never starts a new command.',
+    {
+      taskId: z.string().min(1).describe('Task ID returned by exec, sudo-exec or wait'),
+      waitMs,
+    },
+    async ({ taskId, waitMs }, extra) => toolResult(await execution.wait(taskId, waitMs ?? config.timeout, extra.signal)),
+  );
   return server;
 }
 
 export async function execSshCommandWithConnection(manager: SSHConnectionManager, command: string, stdin?: string) {
-  return toolResult(await execute(manager, command, { stdin }));
+  // decision: complete one-shot helpers synchronously; not return handles because their owning helper may close the connection before continuation.
+  await manager.ensureConnected();
+  return toolResult(await getSession(manager).execute(command, 0, { stdin }));
 }
 
 export async function execSshCommand(sshConfig: SSHConfig, command: string, stdin?: string) {
@@ -324,9 +346,15 @@ export async function execSshCommand(sshConfig: SSHConfig, command: string, stdi
 }
 
 async function main() {
-  const server = createServer(runtimeConfig, async (command, options) => {
-    const manager = await getConnectionManager();
-    return execute(manager, command, { ...options, signal: AbortSignal.any([lifetime.signal, options.signal]) });
+  const server = createServer(runtimeConfig, {
+    async execute(command, waitMs, options = {}) {
+      const manager = await getConnectionManager();
+      return getSession(manager).execute(command, waitMs, { ...options, signal: AbortSignal.any([lifetime.signal, ...(options.signal ? [options.signal] : [])]) });
+    },
+    async wait(taskId, waitMs, signal) {
+      const manager = await getConnectionManager();
+      return getSession(manager).wait(taskId, waitMs, signal);
+    },
   });
   const transport = new StdioServerTransport();
   await server.connect(transport);

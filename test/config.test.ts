@@ -20,6 +20,7 @@ const configEnvironmentNames = [
   'SSH_MCP_DISABLE_SUDO',
   'SSH_MCP_STATE_DIR',
   'SSH_MCP_CLEANUP_AGE',
+  'SSH_MCP_RESULT_AGE',
 ] as const;
 
 function createChildEnvironment(overrides: NodeJS.ProcessEnv): NodeJS.ProcessEnv {
@@ -31,6 +32,13 @@ function createChildEnvironment(overrides: NodeJS.ProcessEnv): NodeJS.ProcessEnv
 }
 
 describe('runtime configuration', () => {
+  it('defaults to a short wait window and one day of result retention while permitting unlimited waiting', () => {
+    expect(resolveRuntimeConfig({}, {})).toMatchObject({ timeout: 10000, resultAge: 86400000 });
+    const config = resolveRuntimeConfig({ host: 'host', user: 'user', timeout: '0' }, {});
+    expect(config.timeout).toBe(0);
+    expect(() => validateConfig(config)).not.toThrow();
+  });
+
   it('loads startup configuration from environment variables', () => {
     const config = resolveRuntimeConfig({}, {
       SSH_MCP_HOST: 'environment-host',
@@ -42,6 +50,7 @@ describe('runtime configuration', () => {
       SSH_MCP_TIMEOUT: '30000',
       SSH_MCP_MAX_CHARS: 'none',
       SSH_MCP_DISABLE_SUDO: 'true',
+      SSH_MCP_RESULT_AGE: '7200000',
     });
 
     expect(config).toEqual({
@@ -57,6 +66,7 @@ describe('runtime configuration', () => {
       disableSudo: true,
       stateDir: undefined,
       cleanupAge: 86400000,
+      resultAge: 7200000,
     });
   });
 
@@ -109,6 +119,8 @@ describe('runtime configuration', () => {
       { port: '22invalid' }, { port: '22.5' }, { port: '0' },
       { timeout: '-1' }, { timeout: 'invalid' },
       { cleanupAge: '-1' }, { cleanupAge: 'invalid' },
+      { resultAge: '0' }, { resultAge: '-1' }, { resultAge: 'invalid' },
+      { resultAge: '1.5' }, { resultAge: 'Infinity' },
     ]) {
       expect(() => validateConfig(resolveRuntimeConfig({ host: 'host', user: 'user', ...argumentsConfig }, {}))).toThrow();
     }
@@ -120,12 +132,12 @@ describe('runtime configuration', () => {
 
   it('uses CLI retention settings over the environment and permits disabling old-instance cleanup', () => {
     expect(resolveRuntimeConfig({}, {
-      SSH_MCP_STATE_DIR: '~/custom/tasks', SSH_MCP_CLEANUP_AGE: '3600000',
-    })).toMatchObject({ stateDir: '~/custom/tasks', cleanupAge: 3600000 });
-    const config = resolveRuntimeConfig({ stateDir: '~/other/tasks', cleanupAge: '0' }, {
-      SSH_MCP_STATE_DIR: '~/custom/tasks', SSH_MCP_CLEANUP_AGE: '3600000',
+      SSH_MCP_STATE_DIR: '~/custom/tasks', SSH_MCP_CLEANUP_AGE: '3600000', SSH_MCP_RESULT_AGE: '7200000',
+    })).toMatchObject({ stateDir: '~/custom/tasks', cleanupAge: 3600000, resultAge: 7200000 });
+    const config = resolveRuntimeConfig({ stateDir: '~/other/tasks', cleanupAge: '0', resultAge: '60000' }, {
+      SSH_MCP_STATE_DIR: '~/custom/tasks', SSH_MCP_CLEANUP_AGE: '3600000', SSH_MCP_RESULT_AGE: '7200000',
     });
-    expect(config).toMatchObject({ stateDir: '~/other/tasks', cleanupAge: 0 });
+    expect(config).toMatchObject({ stateDir: '~/other/tasks', cleanupAge: 0, resultAge: 60000 });
     expect(() => validateConfig({ ...config, host: 'host', user: 'user' })).not.toThrow();
   });
 
@@ -138,7 +150,7 @@ describe('runtime configuration', () => {
       SSH_MCP_DISABLE_SUDO: 'true',
     }));
     try {
-      expect((await client.listTools()).tools.map(tool => tool.name)).toEqual(['exec']);
+      expect((await client.listTools()).tools.map(tool => tool.name).sort()).toEqual(['exec', 'wait']);
       expect((await client.callTool({ name: 'exec', arguments: { command: '123456' } })).isError).toBe(true);
     } finally {
       await client.close();

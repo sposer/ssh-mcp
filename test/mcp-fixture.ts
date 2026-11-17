@@ -4,9 +4,17 @@ import { Client } from '@modelcontextprotocol/sdk/client/index.js';
 import { InMemoryTransport } from '@modelcontextprotocol/sdk/inMemory.js';
 import { StdioServerTransport } from '@modelcontextprotocol/sdk/server/stdio.js';
 import { createServer, type RuntimeConfig } from '../src/index';
+import type { ExecutionOutcome, RemoteSession } from '../src/remote';
 
-export async function connectMcpServer(config: RuntimeConfig, run: Parameters<typeof createServer>[1]): Promise<Client> {
-  const server = createServer(config, run);
+export async function connectMcpServer(
+  config: RuntimeConfig,
+  run: (command: string, options: NonNullable<Parameters<RemoteSession['execute']>[2]> & { waitMs: number }) => Promise<ExecutionOutcome>,
+  wait: RemoteSession['wait'] = async taskId => { throw new Error(`Unknown task: ${taskId}`); },
+): Promise<Client> {
+  const server = createServer(config, {
+    execute: (command, waitMs, options) => run(command, { ...options, waitMs }),
+    wait,
+  });
   const client = new Client({ name: 'ssh-mcp-test', version: '1' }, { capabilities: {} });
   const [clientTransport, serverTransport] = InMemoryTransport.createLinkedPair();
   try {

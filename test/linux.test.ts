@@ -118,6 +118,34 @@ chmod +x '${bin}/rm'; touch '${marker}'`);
     }
   }, 30000);
 
+  it('retires missing tasks against late starts while retaining unfinished commands', async () => {
+    const root = `/tmp/ssh-mcp-${randomUUID()}`;
+    const owner = instance(root);
+    const retiredId = `0000000001-${randomUUID()}`;
+    const runningId = `0000000002-${randomUUID()}`;
+    const gate = `${root}/gate`;
+    let running = false;
+    try {
+      await owner.control('init');
+      expect((await owner.control('clean', { taskId: retiredId })).phase).toBe('cleaned');
+      expect((await owner.control('start', { taskId: retiredId, command: `printf replay > '${root}/effect'` })).phase).toBe('cleaned');
+      await shell(`test ! -f '${root}/effect'`);
+      running = true;
+      await owner.control('start', { taskId: runningId, command: `while [ ! -f '${gate}' ]; do sleep 0.1; done; printf done` });
+      expect((await owner.control('clean', { taskId: runningId })).phase).toBe('retained');
+      await shell(`: > '${gate}'`);
+      const result = await finished(owner, runningId);
+      expect(result.phase).toBe('finished');
+      expect(Buffer.from(result.stdout!, 'base64').toString()).toBe('done');
+      expect((await owner.control('clean', { taskId: runningId })).phase).toBe('cleaned');
+      running = false;
+    } finally {
+      if (running) { await shell(`: > '${gate}'`); await finished(owner, runningId); }
+      if (owner.base.directory) await owner.control('stop');
+      await shell(`rm -rf '${root}'`);
+    }
+  }, 20000);
+
   it('does not execute partial stdin and delivers complete input on retry', async () => {
     const root = `/tmp/ssh-mcp-${randomUUID()}`;
     const owner = instance(root);

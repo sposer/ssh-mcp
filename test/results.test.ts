@@ -24,13 +24,17 @@ describe('MCP tool results', () => {
   });
   afterEach(async () => { await client?.close(); });
 
-  it('keeps execution identity out of the tool arguments', async () => {
+  it('publishes command arguments and a separate task continuation tool', async () => {
     const { tools } = await client.listTools();
-    expect(tools.map(tool => tool.name).sort()).toEqual(['exec', 'sudo-exec']);
-    for (const tool of tools) {
-      expect(Object.keys(tool.inputSchema.properties!).sort()).toEqual(['command', 'description']);
-      expect(tool.inputSchema.required).toEqual(['command']);
+    expect(tools.map(tool => tool.name).sort()).toEqual(['exec', 'sudo-exec', 'wait']);
+    for (const name of ['exec', 'sudo-exec']) {
+      const schema = tools.find(tool => tool.name === name)!.inputSchema;
+      expect(Object.keys(schema.properties!).sort()).toEqual(['command', 'description', 'waitMs']);
+      expect(schema.required).toEqual(['command']);
     }
+    const schema = tools.find(tool => tool.name === 'wait')!.inputSchema;
+    expect(Object.keys(schema.properties!).sort()).toEqual(['taskId', 'waitMs']);
+    expect(schema.required).toEqual(['taskId']);
   });
 
   it('returns stdout verbatim without deduplicating lines or stripping terminal data', async () => {
@@ -69,6 +73,47 @@ describe('MCP tool results', () => {
     const result = await client.callTool({ name: 'exec', arguments: { command: 'silent' } });
     expect(result.isError).not.toBe(true);
     expect(text(result)).toEqual(['']);
+  });
+});
+
+describe('MCP task continuation', () => {
+  it('routes wait windows to the existing task and preserves output through a nonzero completion', async () => {
+    const config = resolveRuntimeConfig({}, {});
+    const taskId = 'synthetic-task';
+    const runs: { command: string; waitMs: number }[] = [];
+    const waits: { taskId: string; waitMs: number }[] = [];
+    const client = await connectMcpServer(config, async (command, options) => {
+      runs.push({ command, waitMs: options.waitMs });
+      return { status: 'running', taskId, stdout: 'before\nsame\nsame\n中\n', stderr: 'warning\n' };
+    }, async (id, waitMs) => {
+      waits.push({ taskId: id, waitMs });
+      return waits.length === 1
+        ? { status: 'running', taskId: id, stdout: 'during\n', stderr: '' }
+        : { stdout: 'after\n', stderr: 'failure\n', code: 7 };
+    });
+    try {
+      const running = await client.callTool({ name: 'exec', arguments: { command: 'business-command', waitMs: 25 } });
+      expect(running.isError).not.toBe(true);
+      expect(running.structuredContent).toEqual({ status: 'running', taskId });
+      expect(text(running).slice(1, 2)).toEqual(['before\nsame\nsame\n中\n']);
+      expect(text(running)[2].endsWith('warning\n')).toBe(true);
+
+      const pending = await client.callTool({ name: 'wait', arguments: { taskId } });
+      expect(pending.isError).not.toBe(true);
+      expect(pending.structuredContent).toEqual({ status: 'running', taskId });
+      expect(text(pending).slice(1)).toEqual(['during\n']);
+
+      const completed = await client.callTool({ name: 'wait', arguments: { taskId, waitMs: 0 } });
+      expect(completed.isError).toBe(true);
+      expect(completed.structuredContent).toBeUndefined();
+      expect(text(completed)[0]).toMatch(/\b7\b/);
+      expect(text(completed)[1]).toBe('after\n');
+      expect(text(completed)[2].endsWith('failure\n')).toBe(true);
+      expect(runs).toEqual([{ command: 'business-command', waitMs: 25 }]);
+      expect(waits).toEqual([{ taskId, waitMs: config.timeout }, { taskId, waitMs: 0 }]);
+    } finally {
+      await client.close();
+    }
   });
 });
 
@@ -114,7 +159,76 @@ describe.skipIf(!nativeTests)('native SSH to MCP result integration', () => {
     expect(text(next)).toEqual(['next']);
   }, 30000);
 
-  it('reports uncertain completion without exposing identity or replaying the command', async () => {
+  it('continues a gated command through real stdio without losing output or repeating its side effect', async () => {
+    const counter = join(home, 'counter');
+    const gate = join(home, 'gate');
+    const tasks = join(home, 'tasks');
+    const before = 'before\nsame\nsame\n中\n';
+    const beforeError = 'warning before\n';
+    const after = 'after\nsame\nsame\n';
+    const afterError = 'failure after\n';
+    const literal = (value: string) => `'${value.replace(/'/g, "''")}'`;
+    const command = process.platform === 'win32'
+      ? powershell(`$ProgressPreference='SilentlyContinue'; [Console]::OutputEncoding=[Text.UTF8Encoding]::new($false); [IO.File]::AppendAllText(${literal(counter)}, 'x'); [Console]::Out.Write(${literal(before)}); [Console]::Error.Write(${literal(beforeError)}); while (-not [IO.File]::Exists(${literal(gate)})) { Start-Sleep -Milliseconds 100 }; [Console]::Out.Write(${literal(after)}); [Console]::Error.Write(${literal(afterError)}); exit 7`)
+      : `printf x >> ${quoteShell(counter)}; (${outputCommand(before, beforeError)}); while [ ! -f ${quoteShell(gate)} ]; do sleep 0.1; done; ${outputCommand(after, afterError, 7)}`;
+    let stdout = '';
+    let stderr = '';
+    let taskId = '';
+    const collect = (result: Awaited<ReturnType<Client['callTool']>>) => {
+      for (const chunk of text(result).slice(1)) {
+        if (chunk.startsWith('stderr:\n')) stderr += chunk.slice('stderr:\n'.length);
+        else stdout += chunk;
+      }
+    };
+    try {
+      let running = await client.callTool({ name: 'exec', arguments: { command, waitMs: 10000 } });
+      const startDeadline = Date.now() + 45000;
+      for (;;) {
+        expect(running.isError).not.toBe(true);
+        expect(running.structuredContent).toEqual({ status: 'running', taskId: expect.any(String) });
+        const id = (running.structuredContent as { taskId: string }).taskId;
+        if (taskId) expect(id).toBe(taskId);
+        else taskId = id;
+        collect(running);
+        if (stdout === before && stderr === beforeError) break;
+        expect(stdout).toBe(before.slice(0, stdout.length));
+        expect(stderr).toBe(beforeError.slice(0, stderr.length));
+        if (Date.now() >= startDeadline) {
+          const [owner] = (await readdir(tasks, { withFileTypes: true })).filter(entry => entry.isDirectory());
+          const files = await Promise.all(['stdout', 'stderr'].map(name => readFile(join(tasks, owner.name, taskId, name), 'utf8')));
+          throw new Error(`Gated command did not publish its initial output: ${JSON.stringify({ stdout, stderr, files, counter: await readFile(counter, 'utf8') })}`);
+        }
+        running = await client.callTool({ name: 'wait', arguments: { taskId, waitMs: 5000 } });
+      }
+
+      await writeFile(gate, '');
+      const completionDeadline = Date.now() + 45000;
+      let completed;
+      for (;;) {
+        completed = await client.callTool({ name: 'wait', arguments: { taskId, waitMs: 5000 } });
+        collect(completed);
+        if (completed.structuredContent?.status !== 'running') break;
+        expect(completed.isError).not.toBe(true);
+        expect(completed.structuredContent).toEqual({ status: 'running', taskId });
+        if (Date.now() >= completionDeadline) throw new Error('Gated command did not complete after releasing its gate');
+      }
+      expect(completed.isError).toBe(true);
+      expect(completed.structuredContent).toBeUndefined();
+      expect(text(completed)[0]).toMatch(/\b7\b/);
+      expect(stdout).toBe(before + after);
+      expect(stderr).toBe(beforeError + afterError);
+      expect(await readFile(counter, 'utf8')).toBe('x');
+      await server.waitForIdle();
+      const owners = (await readdir(tasks, { withFileTypes: true })).filter(entry => entry.isDirectory());
+      expect(owners).toHaveLength(1);
+      const entries = await readdir(join(tasks, owners[0].name), { withFileTypes: true });
+      expect(entries.filter(entry => entry.isDirectory())).toHaveLength(0);
+    } finally {
+      await writeFile(gate, '');
+    }
+  }, 120000);
+
+  it('reports uncertain completion without replaying the command', async () => {
     const counter = join(home, 'counter');
     const tasks = join(home, 'tasks');
     const gate = join(home, 'gate');
@@ -125,7 +239,6 @@ describe.skipIf(!nativeTests)('native SSH to MCP result integration', () => {
     try {
       const result = await client.callTool({ name: 'exec', arguments: { command } });
       expect(result.isError).toBe(true);
-      expect(text(result).join('\n')).not.toMatch(/[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}/i);
       expect(await readFile(counter, 'utf8')).toBe('x');
     } finally {
       await writeFile(gate, '');

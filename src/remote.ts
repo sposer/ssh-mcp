@@ -1,4 +1,5 @@
 import { randomUUID } from 'crypto';
+import { StringDecoder } from 'string_decoder';
 import { setTimeout as delay } from 'timers/promises';
 import { SSHConnectionManager, isRecoverable, waitFor } from './connection';
 import { linuxControl } from './linux';
@@ -6,10 +7,12 @@ import { windowsControl } from './windows';
 import { parseControlResponse, type ControlRequest, type ControlResponse } from './protocol';
 
 export const defaultCleanupAge = 24 * 60 * 60 * 1000;
+export const defaultResultAge = 24 * 60 * 60 * 1000;
 
 export interface RemoteOptions {
   stateDir?: string;
   cleanupAge?: number;
+  resultAge?: number;
 }
 
 export interface SudoExecution {
@@ -32,15 +35,54 @@ export interface ExecutionResult {
   code: number;
 }
 
-interface Task {
-  id: string;
-  command: string;
+export interface RunningExecution {
+  status: 'running';
+  taskId: string;
+  stdout: string;
+  stderr: string;
+}
+
+export type ExecutionOutcome = ExecutionResult | RunningExecution;
+
+class Task {
+  owner?: ControlRequest;
+  start?: ControlRequest;
   input?: string;
-  mode: 'exec' | 'su';
-  stdout: Buffer[];
-  stderr: Buffer[];
-  stdoutOffset: number;
-  stderrOffset: number;
+  ready!: Promise<void>;
+  reading = Promise.resolve();
+  readers = 0;
+  stdoutOffset = 0;
+  stderrOffset = 0;
+  code?: number;
+  error?: unknown;
+  readonly lifecycle = new AbortController();
+  private stdout: Buffer[] = [];
+  private stderr: Buffer[] = [];
+  private readonly stdoutDecoder = new StringDecoder('utf8');
+  private readonly stderrDecoder = new StringDecoder('utf8');
+
+  constructor(readonly id: string, public expiresAt: number) {}
+
+  append(response: ControlResponse): void {
+    const stdout = Buffer.from(response.stdout ?? '', 'base64');
+    const stderr = Buffer.from(response.stderr ?? '', 'base64');
+    if (stdout.length) { this.stdout.push(stdout); this.stdoutOffset += stdout.length; }
+    if (stderr.length) { this.stderr.push(stderr); this.stderrOffset += stderr.length; }
+    if (response.phase === 'finished' && this.stdoutOffset >= (response.stdoutSize ?? 0) && this.stderrOffset >= (response.stderrSize ?? 0)) {
+      this.code = response.code!;
+    }
+  }
+
+  output(): { stdout: string; stderr: string } {
+    // Keep partial UTF-8 characters between waits without retaining previously delivered output.
+    const decode = (decoder: StringDecoder, chunks: Buffer[]) => this.code === undefined
+      ? decoder.write(Buffer.concat(chunks))
+      : decoder.end(Buffer.concat(chunks));
+    const output = { stdout: decode(this.stdoutDecoder, this.stdout), stderr: decode(this.stderrDecoder, this.stderr) };
+    this.stdout = [];
+    this.stderr = [];
+    return output;
+  }
 }
 
 class Deadline {
@@ -91,13 +133,29 @@ export class RemoteSession {
   private cleanupPromise: Promise<void> | null = null;
   private disposed = false;
   private readonly cleanupAge: number;
+  private readonly resultAge: number;
+  private readonly tasks = new Map<string, Task>();
   private readonly lifecycle = new AbortController();
   private readonly lifetime: AbortSignal;
 
   constructor(private readonly manager: SSHConnectionManager, private readonly options: RemoteOptions = {}) {
     this.cleanupAge = options.cleanupAge ?? defaultCleanupAge;
+    this.resultAge = options.resultAge ?? defaultResultAge;
     this.lifetime = AbortSignal.any([manager.signal, this.lifecycle.signal]);
+    if (this.lifetime.aborted) { this.disposed = true; return; }
     this.lifetime.addEventListener('abort', this.onClose, { once: true });
+    this.heartbeat = setInterval(() => {
+      for (const task of this.tasks.values()) {
+        if (!task.readers && task.expiresAt <= Date.now()) this.releaseTask(task);
+      }
+      if (this.heartbeatPending || this.disposed || !this.directory) return;
+      this.heartbeatPending = true;
+      this.control(this.request('heartbeat'), this.lifetime).catch(() => {}).finally(() => {
+        this.heartbeatPending = false;
+        this.drainCleanups();
+      });
+    }, Math.max(100, Math.min(30000, this.resultAge, this.cleanupAge > 0 ? this.cleanupAge / 3 : 30000)));
+    this.heartbeat.unref();
   }
 
   private readonly onClose = () => { void this.dispose(); };
@@ -169,18 +227,6 @@ export class RemoteSession {
         if (response.phase !== 'ready' || !response.directory || !response.generation) throw new Error('Remote task instance could not be initialized');
         this.directory = Buffer.from(response.directory, 'base64').toString('utf8');
         this.generation = response.generation;
-        if (!this.heartbeat) {
-          // The lease outlives TCP connections and protects idle instances from another client's collector.
-          this.heartbeat = setInterval(() => {
-            if (this.heartbeatPending || this.disposed) return;
-            this.heartbeatPending = true;
-            this.control(this.request('heartbeat'), lifetime).catch(() => {}).finally(() => {
-              this.heartbeatPending = false;
-              this.drainCleanups();
-            });
-          }, Math.max(100, Math.min(30000, this.cleanupAge > 0 ? this.cleanupAge / 3 : 30000)));
-          this.heartbeat.unref();
-        }
       })().finally(() => { this.initialization = null; });
     }
     await waitFor(this.initialization, signal);
@@ -210,67 +256,107 @@ export class RemoteSession {
     return waitFor(this.suInitialization, signal);
   }
 
-  async execute(command: string, timeout: number, options: { stdin?: string; sudo?: boolean; signal?: AbortSignal } = {}): Promise<ExecutionResult> {
+  async execute(command: string, waitMs: number, options: { stdin?: string; sudo?: boolean; signal?: AbortSignal } = {}): Promise<ExecutionOutcome> {
     if (this.isClosed()) throw new Error('Remote task session is closed');
-    await this.manager.ensureConnected(options.signal);
-    const signal = options.signal ? AbortSignal.any([this.lifetime, options.signal]) : this.lifetime;
+    options.signal?.throwIfAborted();
+    const task = new Task(`${String(++this.sequence).padStart(10, '0')}-${randomUUID()}`, Date.now() + this.resultAge);
+    this.tasks.set(task.id, task);
+    // Submission belongs to the task: an expired or canceled waiter must not interrupt an uncertain start.
+    task.ready = this.submit(task, command, options).catch(error => { task.error = error; });
+    return this.wait(task.id, waitMs, options.signal);
+  }
+
+  private async submit(task: Task, command: string, options: { stdin?: string; sudo?: boolean }): Promise<void> {
+    const signal = AbortSignal.any([this.lifetime, task.lifecycle.signal]);
     await this.initialize(signal);
     const elevated = await this.ensureSu(signal);
+    signal.throwIfAborted();
     const execution = options.sudo && !elevated
       ? createSudoExecution(command, this.manager.getSudoPassword())
       : { command, stdin: options.stdin };
-    const task: Task = {
-      id: `${String(++this.sequence).padStart(10, '0')}-${randomUUID()}`,
-      command: execution.command, input: execution.stdin, mode: elevated ? 'su' : 'exec',
-      stdout: [], stderr: [], stdoutOffset: 0, stderrOffset: 0,
-    };
-    const owner = this.request('query', { taskId: task.id });
-    const start: ControlRequest = { ...owner, action: 'start', command: task.command, mode: task.mode, inputLength: Buffer.byteLength(task.input ?? '') };
-    const deadline = new Deadline(timeout);
+    task.input = execution.stdin;
+    task.owner = this.request('query', { taskId: task.id });
+    task.start = { ...task.owner, action: 'start', command: execution.command, mode: elevated ? 'su' : 'exec', inputLength: Buffer.byteLength(task.input ?? '') };
+    for (;;) {
+      const response = await this.control(task.start, signal, task.input);
+      if (response.phase !== 'input-needed') return;
+      await delay(100, undefined, { signal });
+    }
+  }
+
+  async wait(taskId: string, waitMs: number, signal?: AbortSignal): Promise<ExecutionOutcome> {
+    if (this.isClosed()) throw new Error('Remote task session is closed');
+    const task = this.tasks.get(taskId);
+    if (!task || (!task.readers && task.expiresAt <= Date.now())) {
+      if (task) { this.releaseTask(task); this.drainCleanups(); }
+      throw new Error('Task is unavailable: already collected, expired, or from another MCP instance');
+    }
+    const window = new AbortController();
+    const timer = waitMs > 0 ? setTimeout(() => window.abort(), waitMs) : undefined;
+    const waiting = AbortSignal.any([this.lifetime, window.signal, ...(signal ? [signal] : [])]);
+    const previous = task.reading;
+    let release!: () => void;
+    const turn = new Promise<void>(resolve => { release = resolve; });
+    task.reading = previous.then(() => turn);
+    task.readers += 1;
+    task.expiresAt = Date.now() + this.resultAge;
+    let acquired = false;
     try {
-      let submitted;
-      do {
-        submitted = await this.control(start, signal, task.input, undefined, deadline);
-        if (submitted.phase === 'input-needed') await deadline.pause(signal);
-      } while (submitted.phase === 'input-needed');
+      await waitFor(previous, waiting);
+      acquired = true;
+      if (!this.tasks.has(task.id)) throw new Error('Task is no longer available');
+      await waitFor(task.ready, waiting);
+      if (task.error) throw task.error;
       for (;;) {
-        // Recovery keeps this task's identity and does not spend its connected execution deadline.
-        const response = await this.control({ ...owner, stdoutOffset: task.stdoutOffset, stderrOffset: task.stderrOffset }, signal, undefined, undefined, deadline);
+        const response = await this.control({ ...task.owner!, stdoutOffset: task.stdoutOffset, stderrOffset: task.stderrOffset }, waiting);
         if (response.phase === 'missing' || response.phase === 'unknown' || response.phase === 'cleaned') {
           console.error(`Remote task ${task.id} has no recoverable completion record (${response.phase}); command was not replayed`);
           throw new Error('Remote command completion could not be confirmed; command was not replayed');
         }
-        const stdout = Buffer.from(response.stdout ?? '', 'base64');
-        const stderr = Buffer.from(response.stderr ?? '', 'base64');
-        if (stdout.length) { task.stdout.push(stdout); task.stdoutOffset += stdout.length; }
-        if (stderr.length) { task.stderr.push(stderr); task.stderrOffset += stderr.length; }
-        if (response.phase === 'finished' && task.stdoutOffset >= (response.stdoutSize ?? 0) && task.stderrOffset >= (response.stderrSize ?? 0)) {
-          const result = {
-            stdout: Buffer.concat(task.stdout).toString('utf8'),
-            stderr: Buffer.concat(task.stderr).toString('utf8'),
-            code: response.code!,
-          };
-          this.cleanups.set(task.id, { ...owner, action: 'clean' });
-          // A cleanup outage must not turn a collected command result into a failed command or a replay.
-          await this.cleanupOnce(task.id);
+        task.append(response);
+        if (task.code !== undefined) {
+          const result = { ...task.output(), code: task.code };
+          this.releaseTask(task);
+          // Cleanup uses the remaining wait window and never changes the collected result.
+          await this.cleanupOnce(task.id, waiting);
           this.drainCleanups();
           return result;
         }
-        if (response.phase === 'queued' && task.mode === 'exec') await this.control(start, signal, task.input, undefined, deadline);
+        if (response.phase === 'queued' && task.start!.mode === 'exec') await this.control(task.start!, waiting, task.input);
         const more = task.stdoutOffset < (response.stdoutSize ?? 0) || task.stderrOffset < (response.stderrSize ?? 0);
-        if (!more) await deadline.pause(signal);
+        if (!more) await delay(100, undefined, { signal: waiting });
       }
     } catch (error) {
-      // A canceled waiter still owns cleanup of its eventual result, but must never submit the command again.
-      this.cleanups.set(task.id, { ...owner, stdoutOffset: Number.MAX_SAFE_INTEGER, stderrOffset: Number.MAX_SAFE_INTEGER });
-      this.drainCleanups();
+      this.lifetime.throwIfAborted();
+      signal?.throwIfAborted();
+      if (!this.tasks.has(task.id)) throw new Error('Task is no longer available');
+      if (window.signal.aborted) {
+        // decision: return a resumable task; not a timeout error because the remote command has not failed.
+        // Only the active reader consumes output; queued waiters cannot steal another response's bytes.
+        return { status: 'running', taskId, ...(acquired ? task.output() : { stdout: '', stderr: '' }) };
+      }
+      if (acquired) { this.releaseTask(task); this.drainCleanups(); }
       throw error;
+    } finally {
+      if (timer) clearTimeout(timer);
+      task.readers -= 1;
+      task.expiresAt = Date.now() + this.resultAge;
+      release();
     }
   }
 
-  private async cleanupOnce(taskId: string): Promise<void> {
+  private releaseTask(task: Task): void {
+    this.tasks.delete(task.id);
+    task.lifecycle.abort();
+    if (!task.owner) return;
+    this.cleanups.set(task.id, task.code !== undefined
+      ? { ...task.owner, action: 'clean' }
+      : { ...task.owner, stdoutOffset: Number.MAX_SAFE_INTEGER, stderrOffset: Number.MAX_SAFE_INTEGER });
+  }
+
+  private async cleanupOnce(taskId: string, waiting?: AbortSignal): Promise<void> {
     try {
-      const signal = AbortSignal.any([this.manager.signal, AbortSignal.timeout(5000)]);
+      const signal = AbortSignal.any([this.manager.signal, AbortSignal.timeout(5000), ...(waiting ? [waiting] : [])]);
       const request = this.cleanups.get(taskId)!;
       const invocation = this.platform === 'windows' ? windowsControl(request) : linuxControl(request);
       const result = await this.manager.run(invocation, signal);
@@ -289,12 +375,17 @@ export class RemoteSession {
         const response = await this.control(request, lifetime);
         if (request.action === 'query') {
           if (response.phase === 'queued' || response.phase === 'running') continue;
-          if (response.phase === 'missing' && (await this.control({ ...request, action: 'heartbeat' }, lifetime)).phase === 'ready') continue;
-          if (response.phase === 'finished') {
+          const missing = response.phase === 'missing' && (await this.control({ ...request, action: 'heartbeat' }, lifetime)).phase === 'ready';
+          if (response.phase === 'finished' || missing) {
+            // decision: retire missing tasks remotely; not drop local records because a delayed start must see the receipt.
             const cleanup = { ...request, action: 'clean' as const };
             this.cleanups.set(taskId, cleanup);
-            await this.control(cleanup, lifetime);
+            const cleaned = await this.control(cleanup, lifetime);
+            if (cleaned.phase === 'retained') { this.cleanups.set(taskId, request); continue; }
           }
+        } else if (response.phase === 'retained') {
+          this.cleanups.set(taskId, { ...request, action: 'query', stdoutOffset: Number.MAX_SAFE_INTEGER, stderrOffset: Number.MAX_SAFE_INTEGER });
+          continue;
         }
         this.cleanups.delete(taskId);
       }
@@ -307,6 +398,7 @@ export class RemoteSession {
     this.lifetime.removeEventListener('abort', this.onClose);
     this.lifecycle.abort();
     if (this.heartbeat) clearInterval(this.heartbeat);
+    this.tasks.clear();
     if (!this.directory || !this.manager.isConnected()) return;
     const signal = AbortSignal.any([this.manager.signal, AbortSignal.timeout(5000)]);
     try {
