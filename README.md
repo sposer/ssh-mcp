@@ -105,6 +105,7 @@ Startup configuration can be provided through command-line arguments or environm
 | Port | `--port` | `SSH_MCP_PORT` | `22` |
 | Password | `--password` | `SSH_MCP_PASSWORD` | None |
 | Private key path | `--key` | `SSH_MCP_KEY` | None |
+| Private key passphrase | `--passphrase` | `SSH_MCP_PASSPHRASE` | None |
 | su password | `--suPassword` | `SSH_MCP_SU_PASSWORD` | None |
 | sudo password | `--sudoPassword` | `SSH_MCP_SUDO_PASSWORD` | None |
 | Default wait window | `--timeout` | `SSH_MCP_TIMEOUT` | `10000` |
@@ -114,9 +115,9 @@ Startup configuration can be provided through command-line arguments or environm
 | Orphan retention | `--cleanupAge` | `SSH_MCP_CLEANUP_AGE` | `86400000` |
 | Uncollected task retention | `--resultAge` | `SSH_MCP_RESULT_AGE` | `86400000` |
 
-Configuration is read once when the server starts. Explicit CLI settings take precedence over the corresponding environment variables. Password and private key form one authentication group: specifying either one on the CLI prevents inherited environment authentication from being mixed into that selection. Empty environment values are ignored. `SSH_MCP_DISABLE_SUDO` accepts `1`, `true`, `0`, or `false`.
+Configuration is read once when the server starts. Explicit CLI settings take precedence over the corresponding environment variables. Password and private key form one authentication group: specifying either one on the CLI prevents inherited environment authentication from being mixed into that selection, while `SSH_MCP_PASSPHRASE` remains available for `--key` unless overridden with `--passphrase`. Empty environment values are ignored. `SSH_MCP_DISABLE_SUDO` accepts `1`, `true`, `0`, or `false`.
 
-Prefer environment injection for passwords. Password arguments can be exposed through process listings and shell history. Environment variables reduce that exposure, but they are not a secret store and remain plaintext if written directly into an MCP client configuration file.
+Prefer environment injection for passwords and key passphrases. Secret arguments can be exposed through process listings and shell history. Environment variables reduce that exposure, but they are not a secret store and remain plaintext if written directly into an MCP client configuration file.
 
 Complete [registry access](#registry-access) first. These examples use standard MCP client configuration and inherit `GITEA_PACKAGE_TOKEN` from the MCP client's environment when registry authentication is needed.
 
@@ -206,7 +207,7 @@ ohmo auth login --source gitea_packages_read
 ohmo auth login --source ssh_example_password
 ```
 
-The Gitea source holds the read token described above; the SSH source holds the SSH/sudo password. Neither value belongs in the JSON. `--port=2222` and `--maxChars=0` are optional: omit them to use port 22 and the default command-length limit. No local clone, build path, or `cwd` is needed.
+The Gitea source holds the read token described above; the SSH source holds the SSH/sudo password. For encrypted private keys, pass `--key=/path/to/private/key` in `args` and bind `SSH_MCP_PASSPHRASE` in `credentials` instead of `SSH_MCP_PASSWORD`. Neither secret belongs in the JSON. `--port=2222` and `--maxChars=0` are optional: omit them to use port 22 and the default command-length limit. No local clone, build path, or `cwd` is needed.
 
 ### Claude Code
 
@@ -232,7 +233,7 @@ claude mcp add --transport stdio ssh-mcp -- bunx --bun --package @craft/ssh-mcp@
 claude mcp add --transport stdio ssh-mcp -- bunx --bun --package @craft/ssh-mcp@latest ssh-mcp --host=example.com --user=root --key=/path/to/private/key --timeout=120000 --maxChars=none
 ```
 
-For password, sudo, or su authentication, prefer `SSH_MCP_PASSWORD`, `SSH_MCP_SUDO_PASSWORD`, and `SSH_MCP_SU_PASSWORD` instead of command-line values.
+For password, key passphrase, sudo, or su authentication, prefer `SSH_MCP_PASSWORD`, `SSH_MCP_PASSPHRASE`, `SSH_MCP_SUDO_PASSWORD`, and `SSH_MCP_SU_PASSWORD` instead of command-line values.
 
 **Installation Scopes:**
 

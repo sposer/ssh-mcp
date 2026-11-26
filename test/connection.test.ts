@@ -1,5 +1,5 @@
 import { afterEach, describe, expect, it } from 'bun:test';
-import type { Connection } from 'ssh2';
+import { utils, type Connection } from 'ssh2';
 import { isRecoverable, SSHConnectionManager, SSHTransportError } from '../src/connection';
 import { startSshServer } from './ssh-fixture';
 
@@ -83,6 +83,74 @@ describe('SSHConnectionManager control transport', () => {
     const error = await rejected(manager.connect());
 
     expect(isRecoverable(error)).toBe(false);
+    expect(opened).toBe(1);
+  }, 10000);
+
+  it('authenticates with an encrypted private key and fails without retrying on missing or wrong passphrase', async () => {
+    const passphrase = 'synthetic-key-passphrase';
+    const keyPair = utils.generateKeyPairSync('ed25519', {
+      passphrase,
+      cipher: 'aes256-ctr',
+      rounds: 16,
+    });
+    const parsedPublicKey = utils.parseKey(keyPair.public);
+    if (parsedPublicKey instanceof Error) throw parsedPublicKey;
+    const allowedPublicKey = Array.isArray(parsedPublicKey) ? parsedPublicKey[0] : parsedPublicKey;
+
+    let opened = 0;
+    const server = await startSshServer(client => {
+      opened += 1;
+      client.on('authentication', context => {
+        if (
+          context.method === 'publickey'
+          && context.key.algo === allowedPublicKey.type
+          && context.key.data.equals(allowedPublicKey.getPublicSSH())
+          && (!context.signature || allowedPublicKey.verify(context.blob, context.signature, context.hashAlgo) === true)
+        ) {
+          context.accept();
+          return;
+        }
+        context.reject(['publickey']);
+      });
+      client.on('ready', () => {
+        client.on('session', accept => {
+          const session = accept();
+          session.on('exec', acceptExec => {
+            const stream = acceptExec();
+            stream.write('key-auth-ok');
+            stream.exit(0);
+            stream.end();
+          });
+        });
+      });
+    });
+    closeServer = server.close;
+
+    manager = new SSHConnectionManager({
+      host: '127.0.0.1',
+      port: server.port,
+      username: 'test',
+      privateKey: keyPair.private,
+      passphrase,
+    });
+    await manager.connect();
+    expect(manager.isConnected()).toBe(true);
+    expect((await manager.run({ command: 'check' })).stdout.toString()).toBe('key-auth-ok');
+    expect(opened).toBe(1);
+    manager.close();
+
+    for (const badPassphrase of [undefined, 'wrong-passphrase']) {
+      manager = new SSHConnectionManager({
+        host: '127.0.0.1',
+        port: server.port,
+        username: 'test',
+        privateKey: keyPair.private,
+        passphrase: badPassphrase,
+      });
+      const error = await rejected(manager.connect());
+      expect(isRecoverable(error)).toBe(false);
+      manager.close();
+    }
     expect(opened).toBe(1);
   }, 10000);
 

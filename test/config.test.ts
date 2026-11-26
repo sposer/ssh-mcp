@@ -1,7 +1,11 @@
+import { mkdtemp, rm, writeFile } from 'fs/promises';
+import { tmpdir } from 'os';
+import { join } from 'path';
 import { describe, expect, it } from 'bun:test';
 import { startMcpServer } from './mcp-fixture';
 import { nativeTests } from './setup';
 import {
+  createSshConfig,
   createSudoExecution,
   resolveRuntimeConfig,
   validateConfig,
@@ -13,6 +17,7 @@ const configEnvironmentNames = [
   'SSH_MCP_USER',
   'SSH_MCP_PASSWORD',
   'SSH_MCP_KEY',
+  'SSH_MCP_PASSPHRASE',
   'SSH_MCP_SU_PASSWORD',
   'SSH_MCP_SUDO_PASSWORD',
   'SSH_MCP_TIMEOUT',
@@ -59,6 +64,7 @@ describe('runtime configuration', () => {
       user: 'environment-user',
       password: 'environment-password',
       key: undefined,
+      passphrase: undefined,
       suPassword: 'environment-su-password',
       sudoPassword: 'environment-sudo-password',
       timeout: 30000,
@@ -77,6 +83,7 @@ describe('runtime configuration', () => {
         SSH_MCP_HOST: 'environment-host',
         SSH_MCP_USER: 'environment-user',
         SSH_MCP_PASSWORD: 'environment-password',
+        SSH_MCP_PASSPHRASE: 'environment-passphrase',
       },
     );
 
@@ -84,16 +91,85 @@ describe('runtime configuration', () => {
     expect(config.user).toBe('cli-user');
     expect(config.key).toBe('/cli/key');
     expect(config.password).toBeUndefined();
+    expect(config.passphrase).toBe('environment-passphrase');
+  });
+
+  it('resolves key passphrase overrides and suppresses inherited passphrase outside key auth', () => {
+    expect(resolveRuntimeConfig(
+      { key: '/cli/key', passphrase: 'cli-passphrase' },
+      { SSH_MCP_PASSPHRASE: 'environment-passphrase' },
+    )).toMatchObject({ key: '/cli/key', passphrase: 'cli-passphrase' });
+
+    expect(resolveRuntimeConfig(
+      { key: '/cli/key', passphrase: '' },
+      { SSH_MCP_PASSPHRASE: 'environment-passphrase' },
+    )).toMatchObject({ key: '/cli/key', passphrase: undefined });
+
+    expect(resolveRuntimeConfig(
+      { password: 'cli-password' },
+      { SSH_MCP_KEY: '/environment/key', SSH_MCP_PASSPHRASE: 'environment-passphrase' },
+    )).toMatchObject({ password: 'cli-password', key: undefined, passphrase: undefined });
+
+    expect(resolveRuntimeConfig(
+      { key: '' },
+      { SSH_MCP_KEY: '/environment/key', SSH_MCP_PASSPHRASE: 'environment-passphrase' },
+    )).toMatchObject({ key: undefined, passphrase: undefined });
+
+    expect(resolveRuntimeConfig(
+      {},
+      { SSH_MCP_KEY: '/environment/key', SSH_MCP_PASSPHRASE: 'environment-passphrase' },
+    )).toMatchObject({ key: '/environment/key', passphrase: 'environment-passphrase' });
   });
 
   it('allows an explicit empty CLI credential to suppress inherited authentication', () => {
     const config = resolveRuntimeConfig(
       { password: '' },
-      { SSH_MCP_PASSWORD: 'environment-password', SSH_MCP_KEY: '/environment/key' },
+      {
+        SSH_MCP_PASSWORD: 'environment-password',
+        SSH_MCP_KEY: '/environment/key',
+        SSH_MCP_PASSPHRASE: 'environment-passphrase',
+      },
     );
 
     expect(config.password).toBeUndefined();
     expect(config.key).toBeUndefined();
+    expect(config.passphrase).toBeUndefined();
+  });
+
+  it('loads private key material and passphrase only when key authentication is selected', async () => {
+    const directory = await mkdtemp(join(tmpdir(), 'ssh-mcp-config-'));
+    const keyPath = join(directory, 'id_ed25519');
+    try {
+      await writeFile(keyPath, 'synthetic-private-key');
+
+      const keyConfig = await createSshConfig(resolveRuntimeConfig(
+        { host: 'example.com', user: 'test', key: keyPath },
+        { SSH_MCP_PASSPHRASE: 'synthetic-passphrase' },
+      ));
+      expect(keyConfig).toMatchObject({
+        host: 'example.com',
+        port: 22,
+        username: 'test',
+        privateKey: 'synthetic-private-key',
+        passphrase: 'synthetic-passphrase',
+      });
+      expect(keyConfig.password).toBeUndefined();
+
+      const passwordConfig = await createSshConfig(resolveRuntimeConfig(
+        { host: 'example.com', user: 'test', password: 'synthetic-password', key: keyPath },
+        { SSH_MCP_PASSPHRASE: 'synthetic-passphrase' },
+      ));
+      expect(passwordConfig).toMatchObject({
+        host: 'example.com',
+        port: 22,
+        username: 'test',
+        password: 'synthetic-password',
+      });
+      expect(passwordConfig.privateKey).toBeUndefined();
+      expect(passwordConfig.passphrase).toBeUndefined();
+    } finally {
+      await rm(directory, { recursive: true, force: true });
+    }
   });
 
   it('treats empty environment values as missing and validates boolean values strictly', () => {

@@ -9,6 +9,7 @@ export interface SSHConfig {
   username: string;
   password?: string;
   privateKey?: string;
+  passphrase?: string;
   suPassword?: string;
   sudoPassword?: string;
 }
@@ -98,6 +99,7 @@ function connectionOptions(config: SSHConfig): ConnectConfig {
     username: config.username,
     password: config.password,
     privateKey: config.privateKey,
+    passphrase: config.passphrase,
     keepaliveInterval: KEEPALIVE_INTERVAL_MS,
     keepaliveCountMax: KEEPALIVE_COUNT_MAX,
   };

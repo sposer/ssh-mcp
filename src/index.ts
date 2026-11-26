@@ -11,7 +11,7 @@ import { RemoteSession, defaultCleanupAge, defaultResultAge, type ExecutionOutco
 export { SSHConnectionManager, type SSHConfig } from './connection';
 export { createSudoExecution, type SudoExecution } from './remote';
 
-type ConfigKey = 'host' | 'port' | 'user' | 'password' | 'key' | 'suPassword' | 'sudoPassword' | 'timeout' | 'maxChars' | 'disableSudo' | 'stateDir' | 'cleanupAge' | 'resultAge';
+type ConfigKey = 'host' | 'port' | 'user' | 'password' | 'key' | 'passphrase' | 'suPassword' | 'sudoPassword' | 'timeout' | 'maxChars' | 'disableSudo' | 'stateDir' | 'cleanupAge' | 'resultAge';
 type ArgumentConfig = Partial<Record<ConfigKey, string | null>>;
 
 export interface RuntimeConfig {
@@ -20,6 +20,7 @@ export interface RuntimeConfig {
   user?: string;
   password?: string;
   key?: string;
+  passphrase?: string;
   suPassword?: string;
   sudoPassword?: string;
   timeout: number;
@@ -36,6 +37,7 @@ const environmentConfigNames = {
   user: 'SSH_MCP_USER',
   password: 'SSH_MCP_PASSWORD',
   key: 'SSH_MCP_KEY',
+  passphrase: 'SSH_MCP_PASSPHRASE',
   suPassword: 'SSH_MCP_SU_PASSWORD',
   sudoPassword: 'SSH_MCP_SUDO_PASSWORD',
   timeout: 'SSH_MCP_TIMEOUT',
@@ -123,6 +125,10 @@ export function resolveRuntimeConfig(argumentsConfig: ArgumentConfig, environmen
   const key = authenticationFromArguments
     ? nonEmptyString(argumentsConfig.key)
     : environmentValue(environment, 'key');
+  // decision: allow SSH_MCP_PASSPHRASE from env when --key is supplied on CLI; not suppress it with authenticationFromArguments because clients commonly pass non-secret --key paths in args and inject the passphrase via env.
+  const passphrase = (!authenticationFromArguments || key !== undefined)
+    ? nonEmptyString(argumentOrEnvironmentValue(argumentsConfig, environment, 'passphrase'))
+    : nonEmptyString(argumentsConfig.passphrase);
   const portValue = argumentOrEnvironmentValue(argumentsConfig, environment, 'port');
   const timeoutValue = argumentOrEnvironmentValue(argumentsConfig, environment, 'timeout');
 
@@ -132,6 +138,7 @@ export function resolveRuntimeConfig(argumentsConfig: ArgumentConfig, environmen
     user: nonEmptyString(argumentOrEnvironmentValue(argumentsConfig, environment, 'user')),
     password,
     key,
+    passphrase,
     suPassword: nonEmptyString(argumentOrEnvironmentValue(argumentsConfig, environment, 'suPassword')),
     sudoPassword: nonEmptyString(argumentOrEnvironmentValue(argumentsConfig, environment, 'sudoPassword')),
     timeout: parseInteger(timeoutValue, 10000),
@@ -201,7 +208,7 @@ let connectionManagerPromise: Promise<SSHConnectionManager> | null = null;
 const sessions = new WeakMap<SSHConnectionManager, RemoteSession>();
 const lifetime = new AbortController();
 
-async function createSshConfig(config: RuntimeConfig): Promise<SSHConfig> {
+export async function createSshConfig(config: RuntimeConfig): Promise<SSHConfig> {
   if (!config.host || !config.user) {
     throw new McpError(ErrorCode.InvalidParams, 'Missing required host or username');
   }
@@ -218,6 +225,9 @@ async function createSshConfig(config: RuntimeConfig): Promise<SSHConfig> {
     sshConfig.password = config.password;
   } else if (config.key) {
     sshConfig.privateKey = await readFile(config.key, 'utf8');
+    if (config.passphrase !== undefined) {
+      sshConfig.passphrase = config.passphrase;
+    }
   }
 
   return sshConfig;
