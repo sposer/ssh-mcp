@@ -396,7 +396,7 @@ bun run inspect -- --config=/path/to/targets.json
 
 ## Publishing
 
-The single [CI workflow](.github/workflows/ci.yml) validates and publishes this fork to public [GitHub Releases](https://github.com/sposer/ssh-mcp/releases). Its Linux `test` job runs the SSH integration checks, and its `windows` job runs native Windows tests. Pull requests only validate. The `publish` job needs both jobs to pass and runs only for pushes to `main`; there is no separate release workflow.
+The single [CI workflow](.github/workflows/ci.yml) validates and publishes this fork to public [GitHub Releases](https://github.com/sposer/ssh-mcp/releases). Its Linux `test` job runs the SSH integration checks, and its `windows` job runs native Windows tests. Pull requests only validate. The `publish` job needs both jobs to pass and runs only on `main`, either after a push or after selecting **Run workflow** on the [CI page](https://github.com/sposer/ssh-mcp/actions/workflows/ci.yml).
 
 ### Prerequisites
 
@@ -409,7 +409,7 @@ The `publish` job installs dependencies with `bun install --frozen-lockfile`, th
 
 It then runs `bun pm pack --filename "$RUNNER_TEMP/ssh-mcp.tgz"`, which invokes the existing `prepack` script to build `build/index.js`. Next, it runs `gh release create` with the built-in `github.token` to create the GitHub Release and tag targeting the tested commit (`$GITHUB_SHA`), attach `ssh-mcp.tgz`, generate release notes, and mark the release as latest. The `package.json` version edit stays only in the publishing checkout: no version-bump commit is pushed to `main`, so there is no version-bump commit loop.
 
-Each `main` push whose validation and publication succeed creates a public GitHub Release with an `ssh-mcp.tgz` asset. The workflow does not delete earlier releases automatically. Consumers can install from the latest release URL or pin a release tag as described in [Installation](#installation).
+Each successful automated or manual release run on `main` creates a public GitHub Release with an `ssh-mcp.tgz` asset. The workflow does not delete earlier releases automatically. Consumers can install from the latest release URL or pin a release tag as described in [Installation](#installation).
 
 ## Disclaimer
 
