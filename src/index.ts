@@ -72,14 +72,94 @@ export function parseConfig(input: unknown, directory: string): RuntimeConfig {
   };
 }
 
-// Example usage: bun src/index.ts --config=path/to/targets.json
-export async function readConfig(args: string[]): Promise<RuntimeConfig> {
-  const option = '--config=';
-  const unknown = args.find(argument => !argument.startsWith(option));
-  if (unknown !== undefined) throw configurationError([`Unknown argument ${unknown.split('=')[0]}; pass the target file with --config=<path>`]);
-  if (args.length !== 1 || args[0].length === option.length) throw configurationError(['Pass exactly one --config=<path>']);
+const legacySettings = {
+  host: 'SSH_MCP_HOST', port: 'SSH_MCP_PORT', user: 'SSH_MCP_USER', key: 'SSH_MCP_KEY',
+  timeout: 'SSH_MCP_TIMEOUT', maxChars: 'SSH_MCP_MAX_CHARS', disableSudo: 'SSH_MCP_DISABLE_SUDO',
+  stateDir: 'SSH_MCP_STATE_DIR', cleanupAge: 'SSH_MCP_CLEANUP_AGE', resultAge: 'SSH_MCP_RESULT_AGE',
+} as const;
+const legacyCredentials = {
+  password: 'SSH_MCP_PASSWORD', passphrase: 'SSH_MCP_PASSPHRASE',
+  suPassword: 'SSH_MCP_SU_PASSWORD', sudoPassword: 'SSH_MCP_SUDO_PASSWORD',
+} as const;
 
-  const path = resolve(args[0].slice(option.length));
+function parseLegacyConfig(args: string[], environment: NodeJS.ProcessEnv, directory: string): RuntimeConfig {
+  const options = new Map<string, string>();
+  for (const arg of args) {
+    const equal = arg.indexOf('=');
+    const flag = equal < 0 ? arg : arg.slice(0, equal);
+    if (!flag.startsWith('--')) throw configurationError(['Use --config=<path> or legacy single-target options']);
+    const key = flag.slice(2);
+    if (Object.hasOwn(legacyCredentials, key)) {
+      const variable = legacyCredentials[key as keyof typeof legacyCredentials];
+      throw configurationError([`Use ${variable} instead of ${flag}`]);
+    }
+    if (!Object.hasOwn(legacySettings, key)) throw configurationError([`Unknown argument ${flag}`]);
+    // The legacy sudo flag is enabled by presence, regardless of its value.
+    if (key === 'disableSudo') options.set(key, 'true');
+    else if (equal < 0 || equal === arg.length - 1) throw configurationError([`Pass ${flag}=<value>`]);
+    else options.set(key, arg.slice(equal + 1));
+  }
+
+  const value = (key: keyof typeof legacySettings) => options.get(key) ?? (environment[legacySettings[key]] || undefined);
+  const numericValue = (key: 'port' | 'timeout' | 'cleanupAge' | 'resultAge') => {
+    const raw = value(key);
+    return raw === undefined ? undefined : Number(raw);
+  };
+  const credential = (key: keyof typeof legacyCredentials) => {
+    const name = legacyCredentials[key];
+    return environment[name] ? name : undefined;
+  };
+
+  const host = value('host');
+  const user = value('user');
+  const missing: string[] = [];
+  if (!host) missing.push('Missing --host or SSH_MCP_HOST');
+  if (!user) missing.push('Missing --user or SSH_MCP_USER');
+  if (missing.length) throw configurationError(missing);
+  const sudoFlag = value('disableSudo')?.toLowerCase();
+  if (sudoFlag !== undefined && !['1', 'true', '0', 'false'].includes(sudoFlag)) {
+    throw configurationError(['SSH_MCP_DISABLE_SUDO must be 1, true, 0, or false']);
+  }
+  const maxChars = value('maxChars');
+  const limit = maxChars?.toLowerCase() === 'none' ? 0 : Number(maxChars);
+  // Keep the old authentication selection: an explicit key overrides inherited password auth;
+  // otherwise an inherited password takes precedence over an inherited key.
+  const passwordEnv = options.has('key') ? undefined : credential('password');
+  const key = passwordEnv ? undefined : value('key');
+  return parseConfig({
+    timeout: numericValue('timeout'),
+    maxChars: Number.isInteger(limit) ? Math.max(0, limit) : undefined,
+    cleanupAge: numericValue('cleanupAge'),
+    resultAge: numericValue('resultAge'),
+    targets: {
+      default: {
+        host, user, port: numericValue('port'), key, passwordEnv,
+        passphraseEnv: key ? credential('passphrase') : undefined,
+        suPasswordEnv: credential('suPassword'), sudoPasswordEnv: credential('sudoPassword'),
+        disableSudo: sudoFlag === '1' || sudoFlag === 'true', stateDir: value('stateDir'),
+      },
+    },
+  }, directory);
+}
+
+export async function readConfig(
+  args: string[], environment: NodeJS.ProcessEnv = process.env, directory = process.cwd(),
+): Promise<RuntimeConfig> {
+  const prefix = '--config=';
+  const fileOption = args.find(arg => arg === '--config' || arg.startsWith(prefix));
+  let file = 'targets.json';
+  if (fileOption !== undefined) {
+    if (!fileOption.startsWith(prefix) || fileOption.length === prefix.length || args.length !== 1) {
+      throw configurationError(['Pass exactly one --config=<path> without other arguments']);
+    }
+    file = fileOption.slice(prefix.length);
+  } else if (args.length || environment.SSH_MCP_HOST || environment.SSH_MCP_USER) {
+    // decision: select a legacy connection before the default file; not merge sources because a coincidental cwd file could redirect old clients.
+    // revisit when legacy clients have migrated to target files.
+    return parseLegacyConfig(args, environment, directory);
+  }
+
+  const path = resolve(directory, file);
   let input: unknown;
   try {
     input = JSON.parse((await readFile(path, 'utf8')).replace(/^\uFEFF/, ''));

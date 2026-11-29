@@ -33,12 +33,17 @@ export async function connectMcpServer(
 }
 
 // Writes the target file for one server process and removes it when the client closes.
-export async function startMcpServer(config: unknown, environment: NodeJS.ProcessEnv = process.env): Promise<Client> {
+export async function startMcpServer(
+  config: unknown, environment: NodeJS.ProcessEnv = process.env, source: 'explicit' | 'cwd' = 'explicit',
+): Promise<Client> {
   const directory = await mkdtemp(join(tmpdir(), 'ssh-mcp-targets-'));
   const configPath = join(directory, 'targets.json');
   await writeFile(configPath, JSON.stringify(config));
+  const args = [join(process.cwd(), 'src', 'index.ts')];
+  if (source === 'explicit') args.push(`--config=${configPath}`);
   // decision: own the child and reuse the SDK's stream transport; not StdioClientTransport because SDK 1.17.5 cannot request windowsHide and close() does not wait for process exit.
-  const child = spawn(process.execPath, [join(process.cwd(), 'src', 'index.ts'), `--config=${configPath}`], {
+  const child = spawn(process.execPath, args, {
+    cwd: source === 'cwd' ? directory : undefined,
     env: { ...environment, SSH_MCP_TEST: '1' },
     stdio: ['pipe', 'pipe', 'pipe'],
     windowsHide: true,

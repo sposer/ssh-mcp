@@ -114,7 +114,7 @@ Package access follows the owning Gitea user or organization (`Craft`), not the 
 bunx --bun --package @craft/ssh-mcp@latest ssh-mcp --config=/path/to/targets.json
 ```
 
-The package name is `@craft/ssh-mcp`; its executable remains `ssh-mcp`, backed by `build/index.js`. `--config` is its only argument; the [target file](#client-setup) holds the rest of the configuration.
+The package name is `@craft/ssh-mcp`; its executable remains `ssh-mcp`, backed by `build/index.js`. Omit `--config` if the server starts in the directory containing `targets.json` and no [legacy single-target configuration](#legacy-single-target-configuration) is set.
 
 `@latest` checks the registry when the server starts. Restart the MCP server to pick up an upgrade; a running server does not update itself. Replace `@latest` with a published fixed version for reproducible use or rollback.
 
@@ -124,7 +124,13 @@ You can configure your IDE or LLM like Cursor, Windsurf, Claude Desktop to use t
 
 ### Target file
 
-The server reads one JSON target file named by `--config=<path>`. A relative `--config` path resolves against the server's working directory, which the MCP client chooses, so client configurations should use an absolute path. The file is read once at startup; unknown settings or invalid values stop the server with a configuration error naming each setting.
+The server selects one configuration at startup, in this order:
+
+1. `--config=<path>` reads the specified JSON file. A relative path resolves against the server's working directory; use an absolute path if the MCP client controls that directory.
+2. [Legacy single-target configuration](#legacy-single-target-configuration) applies when a legacy CLI flag or a nonempty `SSH_MCP_HOST` or `SSH_MCP_USER` is set.
+3. Otherwise the server reads `targets.json` in its working directory. It does not search parent directories.
+
+The server does not combine sources or fall back if the selected configuration is missing or invalid. Missing file errors show the path the server tried.
 
 ```json
 {
@@ -176,6 +182,27 @@ Each target accepts:
 Target names become the allowed values of the tools' `target` argument. Each target connects on first use and keeps its own SSH connection and remote task instance.
 
 Secret values never appear in the target file. Each `*Env` setting names an environment variable of the MCP server process, read when that target first connects. A missing or empty variable fails calls to that target with an error naming the variable, while other targets keep working. Several settings can name the same variable, as `db` does for its SSH and sudo password. Environment variables keep secrets out of shared files and process listings, but they are not a secret store and remain plaintext if written directly into an MCP client configuration file.
+
+### Legacy single-target configuration
+
+Existing clients can keep `--host=<host>` and `--user=<user>` or set `SSH_MCP_HOST` and `SSH_MCP_USER` in the server's environment. No target file is needed. Do not pass legacy flags alongside `--config`; use `--config` alone to select a file even if the old environment settings are still present.
+
+| Setting | CLI | Environment |
+| --- | --- | --- |
+| Host | `--host=<host>` | `SSH_MCP_HOST` |
+| Account | `--user=<user>` | `SSH_MCP_USER` |
+| Port | `--port=<port>` | `SSH_MCP_PORT` |
+| Private key path | `--key=<path>` | `SSH_MCP_KEY` |
+| Default wait | `--timeout=<ms>` | `SSH_MCP_TIMEOUT` |
+| Command length | `--maxChars=<limit>` | `SSH_MCP_MAX_CHARS` |
+| Disable sudo | `--disableSudo` | `SSH_MCP_DISABLE_SUDO` |
+| Remote task root | `--stateDir=<path>` | `SSH_MCP_STATE_DIR` |
+| Orphan retention | `--cleanupAge=<ms>` | `SSH_MCP_CLEANUP_AGE` |
+| Result retention | `--resultAge=<ms>` | `SSH_MCP_RESULT_AGE` |
+
+Flags override their corresponding environment settings. In this mode, relative key paths resolve against the server's working directory, `--maxChars=none` still removes the limit, and `SSH_MCP_DISABLE_SUDO` accepts `1`, `true`, `0`, or `false`.
+
+Inject credentials with `SSH_MCP_PASSWORD`, `SSH_MCP_PASSPHRASE`, `SSH_MCP_SU_PASSWORD`, or `SSH_MCP_SUDO_PASSWORD`. These variables alone do not select legacy mode. `--key` overrides an inherited password; otherwise `SSH_MCP_PASSWORD` takes precedence over `SSH_MCP_KEY`. If an existing launch command passes `--password`, `--passphrase`, `--suPassword`, or `--sudoPassword`, move the value to its corresponding environment variable before upgrading.
 
 ### MCP clients
 
@@ -254,7 +281,7 @@ Launch Claude Code with the variables named in the [target file](#target-file) i
 claude mcp add --transport stdio ssh-mcp -- bunx --bun --package @craft/ssh-mcp@latest ssh-mcp --config=/path/to/targets.json
 ```
 
-Wait windows, command length and other settings belong in the target file.
+With `--config`, set wait windows, command length and other settings in the target file.
 
 **Installation Scopes:**
 
