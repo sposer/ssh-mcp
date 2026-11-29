@@ -6,6 +6,9 @@ on:
   pull_request:
     branches: [ main ]
 
+permissions:
+  contents: read
+
 jobs:
   test:
     runs-on: ubuntu-latest
@@ -67,23 +70,30 @@ jobs:
     needs: [test, windows]
     if: github.event_name == 'push' && github.ref == 'refs/heads/main'
     runs-on: ubuntu-latest
+    permissions:
+      contents: write
     steps:
       - uses: actions/checkout@v4
       - uses: oven-sh/setup-bun@v2
       - run: bun install --frozen-lockfile
       # decision: generate versions only in the publishing checkout; not commit version bumps because those commits would retrigger the push workflow.
       - name: Assign CI package version
-        env:
-          CI_RUN_ID: ${{ github.run_id }}
-          CI_RUN_ATTEMPT: ${{ github.run_attempt }}
+        id: version
         run: |
           bun -e '
             const manifest = await Bun.file("package.json").json();
-            manifest.version += `-main.${process.env.CI_RUN_ID}.${process.env.CI_RUN_ATTEMPT}`;
+            manifest.version += `-main.${process.env.GITHUB_RUN_ID}.${process.env.GITHUB_RUN_ATTEMPT}`;
             await Bun.write("package.json", JSON.stringify(manifest, null, 2) + "\n");
-            console.log(`${manifest.name}@${manifest.version}`);
-          '
-      - name: Publish to Gitea Registry
+            console.log(`tag=v${manifest.version}`);
+          ' >> "$GITHUB_OUTPUT"
+      - name: Pack the MCP server
+        run: bun pm pack --filename "$RUNNER_TEMP/ssh-mcp.tgz"
+      # decision: publish the Bun tarball as a Release asset; not GitHub Packages because downloads from the public repository do not need package credentials.
+      - name: Publish to GitHub Releases
         env:
-          GITEA_PACKAGE_TOKEN: ${{ secrets.GITEA_PACKAGE_TOKEN }}
-        run: bun publish --tag latest
+          GH_TOKEN: ${{ github.token }}
+          RELEASE_TAG: ${{ steps.version.outputs.tag }}
+        run: >-
+          gh release create "$RELEASE_TAG" "$RUNNER_TEMP/ssh-mcp.tgz"
+          --repo "$GITHUB_REPOSITORY" --target "$GITHUB_SHA"
+          --title "$RELEASE_TAG" --generate-notes --latest

@@ -1,10 +1,10 @@
 # SSH MCP Server
 
-[Source](https://git.heue.top/Craft/ssh-mcp) · [MIT License](./LICENSE)
+[Source](https://github.com/sposer/ssh-mcp) · [Releases](https://github.com/sposer/ssh-mcp/releases) · [MIT License](./LICENSE)
 
 **SSH MCP Server** is a local Model Context Protocol (MCP) server that exposes SSH control for Linux and Windows systems, enabling LLMs and other MCP clients to execute shell commands securely via SSH.
 
-This fork is distributed as `@craft/ssh-mcp` through Gitea Registry. It is based on [tufantunc/ssh-mcp](https://github.com/tufantunc/ssh-mcp).
+This fork is distributed as `@craft/ssh-mcp` (`ssh-mcp.tgz`) through public [GitHub Releases](https://github.com/sposer/ssh-mcp/releases). It is based on [tufantunc/ssh-mcp](https://github.com/tufantunc/ssh-mcp).
 
 ## Contents
 
@@ -91,32 +91,21 @@ Command length and default wait settings are documented in [Client Setup](#clien
 
 ## Installation
 
-Bun 1.3 or newer is required for dependency management and execution. Normal use runs the published package; no repository clone, local build, or `cwd` setting is required.
-
-### Registry access
-
-Configure the `@craft` scope in your **user-level** `.npmrc` (`~/.npmrc`, or `%USERPROFILE%\.npmrc` on Windows):
-
-```ini
-@craft:registry=https://git.heue.top/api/packages/Craft/npm/
-//git.heue.top/api/packages/Craft/npm/:_authToken=${GITEA_PACKAGE_TOKEN}
-```
-
-The registry URL is `https://git.heue.top/api/packages/Craft/npm/`. Keep the default registry at npmjs: public dependencies still come from npmjs, so do not replace the default `registry` setting with the Gitea URL. The repository's [`.npmrc`](.npmrc) provides the same scoped configuration for source development and CI; package consumers need their own user-level configuration.
-
-When package access requires authentication, create a Gitea personal access token with `read:package` for an account with read access to the package. Supply it as `GITEA_PACKAGE_TOKEN` in the environment of the shell or MCP client launching `bunx`; keep the variable reference in `.npmrc`, not a literal token. For anonymous package access, omit the `_authToken` line.
-
-Package access follows the owning Gitea user or organization (`Craft`), not the visibility of a linked repository. The package can be associated with the `ssh-mcp` repository after its first publication; that association does not define package permissions.
-
-### Run the package
+Bun 1.3 or newer is required for dependency management and execution. Normal use runs the published `ssh-mcp.tgz` release asset directly from public [GitHub Releases](https://github.com/sposer/ssh-mcp/releases); no repository clone, local build, or `cwd` setting is required.
 
 ```bash
-bunx --bun --package @craft/ssh-mcp@latest ssh-mcp --config=/path/to/targets.json
+bunx --bun --package "@craft/ssh-mcp@https://github.com/sposer/ssh-mcp/releases/latest/download/ssh-mcp.tgz" ssh-mcp --config=/path/to/targets.json
 ```
 
 The package name is `@craft/ssh-mcp`; its executable remains `ssh-mcp`, backed by `build/index.js`. Omit `--config` if the server starts in the directory containing `targets.json` and no [legacy single-target configuration](#legacy-single-target-configuration) is set.
 
-`@latest` checks the registry when the server starts. Restart the MCP server to pick up an upgrade; a running server does not update itself. Replace `@latest` with a published fixed version for reproducible use or rollback.
+Bun may cache the `/releases/latest/download/ssh-mcp.tgz` URL, and a running MCP server does not update itself. For reproducible installs, explicit upgrades, or rollback, pin a published release tag using `/releases/download/<tag>/ssh-mcp.tgz`:
+
+```bash
+bunx --bun --package "@craft/ssh-mcp@https://github.com/sposer/ssh-mcp/releases/download/<tag>/ssh-mcp.tgz" ssh-mcp --config=/path/to/targets.json
+```
+
+Replace `<tag>` with a release tag such as `v1.5.0-main.<run_id>.<attempt>`.
 
 ## Client Setup
 
@@ -206,14 +195,20 @@ Inject credentials with `SSH_MCP_PASSWORD`, `SSH_MCP_PASSPHRASE`, `SSH_MCP_SU_PA
 
 ### MCP clients
 
-Complete [registry access](#registry-access) first. This standard MCP client configuration inherits `GITEA_PACKAGE_TOKEN`, when registry authentication is needed, and the variables named in the target file from the MCP client's environment:
+This standard MCP client configuration inherits the variables named in the [target file](#target-file) from the MCP client's environment:
 
 ```json
 {
   "mcpServers": {
     "ssh-mcp": {
       "command": "bunx",
-      "args": ["--bun", "--package", "@craft/ssh-mcp@latest", "ssh-mcp", "--config=/path/to/targets.json"]
+      "args": [
+        "--bun",
+        "--package",
+        "@craft/ssh-mcp@https://github.com/sposer/ssh-mcp/releases/latest/download/ssh-mcp.tgz",
+        "ssh-mcp",
+        "--config=/path/to/targets.json"
+      ]
     }
   }
 }
@@ -221,7 +216,7 @@ Complete [registry access](#registry-access) first. This standard MCP client con
 
 ### ohmo
 
-Configure [registry access](#registry-access), then insert this entry in ohmo's MCP server map:
+Insert this entry in ohmo's MCP server map:
 
 ```json
 {
@@ -231,17 +226,11 @@ Configure [registry access](#registry-access), then insert this entry in ohmo's 
     "args": [
       "--bun",
       "--package",
-      "@craft/ssh-mcp@latest",
+      "@craft/ssh-mcp@https://github.com/sposer/ssh-mcp/releases/latest/download/ssh-mcp.tgz",
       "ssh-mcp",
       "--config=/path/to/targets.json"
     ],
     "credentials": [
-      {
-        "auth_source": "gitea_packages_read",
-        "target": "env",
-        "key": "GITEA_PACKAGE_TOKEN",
-        "prefix": ""
-      },
       {
         "auth_source": "ssh_web_passphrase",
         "target": "env",
@@ -259,17 +248,16 @@ Configure [registry access](#registry-access), then insert this entry in ohmo's 
 }
 ```
 
-`credentials` is an ohmo-specific feature, not a generic MCP configuration field. It injects stored credentials into the launched process's environment under the variable names referenced by the [target file](#target-file) above. The source names are synthetic: reuse your existing SSH authentication sources instead of creating duplicates. Include the Gitea credential according to [registry access](#registry-access).
+`credentials` is an ohmo-specific feature, not a generic MCP configuration field. It injects stored credentials into the launched process's environment under the variable names referenced by the [target file](#target-file) above. The source names are synthetic: reuse your existing SSH authentication sources instead of creating duplicates.
 
 If the required sources do not already exist, create them interactively:
 
 ```sh
-ohmo auth login --source gitea_packages_read
 ohmo auth login --source ssh_web_passphrase
 ohmo auth login --source ssh_db_password
 ```
 
-The Gitea source holds the read token described above. The SSH sources hold the `web` key passphrase and the `db` password, which that target uses for both SSH and sudo. No local clone, build path, or `cwd` is needed.
+The SSH sources hold the `web` key passphrase and the `db` password, which that target uses for both SSH and sudo. No local clone, build path, or `cwd` is needed.
 
 ### Claude Code
 
@@ -278,7 +266,7 @@ You can add this MCP server to Claude Code using the `claude mcp add` command. T
 Launch Claude Code with the variables named in the [target file](#target-file) in its environment, then register the server with that file:
 
 ```bash
-claude mcp add --transport stdio ssh-mcp -- bunx --bun --package @craft/ssh-mcp@latest ssh-mcp --config=/path/to/targets.json
+claude mcp add --transport stdio ssh-mcp -- bunx --bun --package "@craft/ssh-mcp@https://github.com/sposer/ssh-mcp/releases/latest/download/ssh-mcp.tgz" ssh-mcp --config=/path/to/targets.json
 ```
 
 With `--config`, set wait windows, command length and other settings in the target file.
@@ -289,17 +277,17 @@ You can specify the scope when adding the server:
 
 - **Local scope** (default): For personal use in the current project
   ```bash
-  claude mcp add --transport stdio ssh-mcp --scope local -- bunx --bun --package @craft/ssh-mcp@latest ssh-mcp --config=/path/to/targets.json
+  claude mcp add --transport stdio ssh-mcp --scope local -- bunx --bun --package "@craft/ssh-mcp@https://github.com/sposer/ssh-mcp/releases/latest/download/ssh-mcp.tgz" ssh-mcp --config=/path/to/targets.json
   ```
 
 - **Project scope**: Share the server definition with your team. Do not place credentials in the shared `.mcp.json` file.
   ```bash
-  claude mcp add --transport stdio ssh-mcp --scope project -- bunx --bun --package @craft/ssh-mcp@latest ssh-mcp --config=/path/to/targets.json
+  claude mcp add --transport stdio ssh-mcp --scope project -- bunx --bun --package "@craft/ssh-mcp@https://github.com/sposer/ssh-mcp/releases/latest/download/ssh-mcp.tgz" ssh-mcp --config=/path/to/targets.json
   ```
 
 - **User scope**: Available across all your projects
   ```bash
-  claude mcp add --transport stdio ssh-mcp --scope user -- bunx --bun --package @craft/ssh-mcp@latest ssh-mcp --config=/path/to/targets.json
+  claude mcp add --transport stdio ssh-mcp --scope user -- bunx --bun --package "@craft/ssh-mcp@https://github.com/sposer/ssh-mcp/releases/latest/download/ssh-mcp.tgz" ssh-mcp --config=/path/to/targets.json
   ```
 
 
@@ -354,12 +342,12 @@ Heartbeats protect live instances. Initialization and completed-task cleanup opp
 Clone the current source repository and install the locked dependencies:
 
 ```sh
-git clone https://git.heue.top/Craft/ssh-mcp.git
+git clone https://github.com/sposer/ssh-mcp.git
 cd ssh-mcp
 bun install --frozen-lockfile
 ```
 
-Use the same [registry configuration](#registry-access) for source work. Run the existing source entrypoint with a [target file](#target-file):
+Run the existing source entrypoint with a [target file](#target-file):
 
 ```sh
 bun run start -- --config=/path/to/targets.json
@@ -408,21 +396,20 @@ bun run inspect -- --config=/path/to/targets.json
 
 ## Publishing
 
-The single [CI workflow](.github/workflows/ci.yml) validates and publishes this fork. Its Linux `test` job runs the SSH integration checks, and its `windows` job runs native Windows tests. Pull requests only validate. The `publish` job needs both jobs to pass and runs only for pushes to `main`; there is no separate release workflow.
+The single [CI workflow](.github/workflows/ci.yml) validates and publishes this fork to public [GitHub Releases](https://github.com/sposer/ssh-mcp/releases). Its Linux `test` job runs the SSH integration checks, and its `windows` job runs native Windows tests. Pull requests only validate. The `publish` job needs both jobs to pass and runs only for pushes to `main`; there is no separate release workflow.
 
 ### Prerequisites
 
-- Gitea Registry must accept npm packages under the `Craft` owner. Package permissions follow [registry access](#registry-access).
-- Set the repository CI secret `GITEA_PACKAGE_TOKEN` to a Gitea personal access token with `write:package`. The token's account must also have actual write access to packages owned by `Craft`; the token scope alone does not grant owner access. The default `GITEA_TOKEN` is not used for package publishing.
-- Provide CI runners for the workflow's Linux and Windows jobs, including support for the Linux job's disposable SSH service. The same workflow can be used on Gitea Actions with compatible runners and Actions support; it uses the same workflow path and registry configuration.
+- GitHub Actions must be enabled on `sposer/ssh-mcp` with `ubuntu-latest` and `windows-latest` runners, including container service support on Linux for the disposable SSH service.
+- The `publish` job uses the default built-in `github.token` (`GH_TOKEN`) with job-level `contents: write` permission to create GitHub Releases and upload assets; no custom access token or repository secret is required.
 
 ### Version and publication lifecycle
 
-The publish job installs dependencies with `bun install --frozen-lockfile`, then changes only its checkout's `package.json` version to `${baseVersion}-main.${github.run_id}.${github.run_attempt}`. `baseVersion` is the checked-in package version; for example, `1.5.0` with run ID `123` and attempt `1` becomes `1.5.0-main.123.1`.
+The `publish` job installs dependencies with `bun install --frozen-lockfile`, then updates only its checkout's `package.json` version to `${baseVersion}-main.${github.run_id}.${github.run_attempt}` and derives the release tag `v${baseVersion}-main.${github.run_id}.${github.run_attempt}`. `baseVersion` is the checked-in package version in `package.json`; for example, `1.5.0` with run ID `123` and attempt `1` produces package version `1.5.0-main.123.1` and release tag `v1.5.0-main.123.1`.
 
-It then runs `bun publish --tag latest` using the repository [`.npmrc`](.npmrc) and the CI secret. Publishing invokes the existing `prepack` script to build `build/index.js`, publishes `@craft/ssh-mcp`, and updates the `latest` tag. The generated version stays in the publishing checkout: no version commit or Git tag is created, so there is no version-bump commit loop.
+It then runs `bun pm pack --filename "$RUNNER_TEMP/ssh-mcp.tgz"`, which invokes the existing `prepack` script to build `build/index.js`. Next, it runs `gh release create` with the built-in `github.token` to create the GitHub Release and tag targeting the tested commit (`$GITHUB_SHA`), attach `ssh-mcp.tgz`, generate release notes, and mark the release as latest. The `package.json` version edit stays only in the publishing checkout: no version-bump commit is pushed to `main`, so there is no version-bump commit loop.
 
-Each `main` push whose validation and publication succeed leaves a package version in Gitea Registry. The workflow does not delete package versions automatically. Consumers can follow `@latest` or pin a published version as described in [Installation](#run-the-package).
+Each `main` push whose validation and publication succeed creates a public GitHub Release with an `ssh-mcp.tgz` asset. The workflow does not delete earlier releases automatically. Consumers can install from the latest release URL or pin a release tag as described in [Installation](#installation).
 
 ## Disclaimer
 

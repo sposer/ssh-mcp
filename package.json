@@ -31,13 +31,13 @@
     "@types/ssh2": "^1.15.5",
     "typescript": "^5.9.2"
   },
-  "homepage": "https://git.heue.top/Craft/ssh-mcp#readme",
+  "homepage": "https://github.com/sposer/ssh-mcp#readme",
   "repository": {
     "type": "git",
-    "url": "https://git.heue.top/Craft/ssh-mcp.git"
+    "url": "git+https://github.com/sposer/ssh-mcp.git"
   },
   "bugs": {
-    "url": "https://git.heue.top/Craft/ssh-mcp/issues"
+    "url": "https://github.com/sposer/ssh-mcp/issues"
   },
   "keywords": [
     "ssh",
