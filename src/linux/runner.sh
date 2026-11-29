@@ -90,13 +90,9 @@ while ssh_mcp_generation_matches && [ ! -f "$SSH_MCP_OWNER/stopped" ]; do
     SSH_MCP_CAT=$(ssh_mcp_quote "$(command -v cat)")
     SSH_MCP_SOURCE=$(ssh_mcp_quote "$SSH_MCP_JOB/command")
     printf "command printf '\\n__SSH_MCP_BEGIN_%s__\\n'; eval \"\$(%s %s)\"; command printf '\\n__SSH_MCP_END_%s__%%s\\n' \"\$?\"\n" "$SSH_MCP_TASK" "$SSH_MCP_CAT" "$SSH_MCP_SOURCE" "$SSH_MCP_TASK" >&3
-    SSH_MCP_BEGIN=''
     SSH_MCP_END=''
     SSH_MCP_HAS_END=1
     while [ -z "$SSH_MCP_END" ]; do
-      if [ -z "$SSH_MCP_BEGIN" ]; then
-        SSH_MCP_BEGIN=$(head -c 65536 "$SSH_MCP_OWNER/terminal" | ssh_mcp_frame "__SSH_MCP_BEGIN_${SSH_MCP_TASK}__" 0 1)
-      fi
       SSH_MCP_TOTAL=$(ssh_mcp_size "$SSH_MCP_OWNER/terminal")
       SSH_MCP_BASE=$((SSH_MCP_TOTAL > 65536 ? SSH_MCP_TOTAL - 65536 : 0))
       SSH_MCP_END=$(tail -c 65536 "$SSH_MCP_OWNER/terminal" | ssh_mcp_frame "__SSH_MCP_END_${SSH_MCP_TASK}__" "$SSH_MCP_BASE" 0)
@@ -109,6 +105,8 @@ while ssh_mcp_generation_matches && [ ! -f "$SSH_MCP_OWNER/stopped" ]; do
       fi
       [ -n "$SSH_MCP_END" ] || sleep 0.1
     done
+    # decision: read BEGIN after observing END; not before polling END because both markers can arrive between the two reads.
+    SSH_MCP_BEGIN=$(head -c 65536 "$SSH_MCP_OWNER/terminal" | ssh_mcp_frame "__SSH_MCP_BEGIN_${SSH_MCP_TASK}__" 0 1)
     if [ -n "$SSH_MCP_BEGIN" ]; then
       set -- $SSH_MCP_BEGIN
       SSH_MCP_OFFSET=$1
