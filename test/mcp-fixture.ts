@@ -10,10 +10,12 @@ export async function connectMcpServer(
   config: RuntimeConfig,
   run: (command: string, options: NonNullable<Parameters<RemoteSession['execute']>[2]> & { waitMs: number }) => Promise<ExecutionOutcome>,
   wait: RemoteSession['wait'] = async taskId => { throw new Error(`Unknown task: ${taskId}`); },
+  transfer: RemoteSession['transfer'] = async request => { throw new Error(`Unexpected ${request.direction}`); },
 ): Promise<Client> {
   const server = createServer(config, {
     execute: (command, waitMs, options) => run(command, { ...options, waitMs }),
     wait,
+    transfer,
   });
   const client = new Client({ name: 'ssh-mcp-test', version: '1' }, { capabilities: {} });
   const [clientTransport, serverTransport] = InMemoryTransport.createLinkedPair();

@@ -1,9 +1,10 @@
 import { generateKeyPairSync } from 'crypto';
 import { execFileSync, spawn } from 'child_process';
+import { closeSync, fstatSync, openSync, readSync, unlinkSync, writeSync } from 'fs';
 import { readFile } from 'fs/promises';
-import { join } from 'path';
+import { join, posix } from 'path';
 import type { Socket } from 'net';
-import { Connection, Server } from 'ssh2';
+import { Connection, Server, utils, type Attributes } from 'ssh2';
 
 let privateKeyPem: string | Buffer | undefined;
 
@@ -163,6 +164,109 @@ export async function startShellServer(options: {
       // decision: await execution-process closure; not socket closure alone because Windows shells can still hold the temporary cwd.
       await server.close();
       await waitForIdle();
+    },
+  };
+}
+
+export interface SftpOperation {
+  connection: number;
+  op: 'open' | 'read' | 'write';
+  path?: string;
+  flags?: number;
+  offset?: number;
+}
+
+/**
+ * Serves SFTP from a local directory mapped to the remote root, with `home` as the login directory.
+ * `intercept` runs before a request is answered: a promise delays the response and 'disconnect' drops the socket.
+ */
+export async function startSftpServer(options: {
+  root: string;
+  home?: string;
+  intercept?: (operation: SftpOperation) => void | 'disconnect' | Promise<void>;
+}) {
+  const { STATUS_CODE } = utils.sftp;
+  const home = options.home ?? '/home/test';
+  const local = (path: string) => join(options.root, ...posix.resolve(home, path).split('/'));
+  const descriptors = new Set<number>();
+  let connections = 0;
+  const server = await startSshServer(client => {
+    const connection = ++connections;
+    client.on('authentication', context => context.accept());
+    client.on('ready', () => client.on('session', accept => accept().on('sftp', acceptSftp => {
+      const sftp = acceptSftp();
+      const handles = new Map<number, number>();
+      let nextHandle = 0;
+      const descriptor = (handle: Buffer) => {
+        const fd = handles.get(handle.readUInt32BE(0));
+        if (fd === undefined) throw Object.assign(new Error('Invalid handle'), { code: 'EBADF' });
+        return fd;
+      };
+      const release = () => {
+        for (const fd of handles.values()) { closeSync(fd); descriptors.delete(fd); }
+        handles.clear();
+      };
+      sftp.once('end', release).once('close', release);
+      const reply = async (reqId: number, operation: Omit<SftpOperation, 'connection'> | undefined, respond: () => void) => {
+        try {
+          if (operation && await options.intercept?.({ connection, ...operation }) === 'disconnect') {
+            (client as Connection & { _sock: Socket })._sock.destroy();
+            return;
+          }
+          respond();
+        } catch (error) {
+          const code = (error as NodeJS.ErrnoException).code;
+          sftp.status(reqId, code === 'ENOENT' ? STATUS_CODE.NO_SUCH_FILE : code === 'EACCES' ? STATUS_CODE.PERMISSION_DENIED : STATUS_CODE.FAILURE, (error as Error).message);
+        }
+      };
+      sftp.on('OPEN', (reqId, filename, flags, attrs) => void reply(reqId, { op: 'open', path: filename, flags }, () => {
+        // ssh2 names only fopen-style combinations; a resumed write opens an existing file without truncation.
+        const mode = utils.sftp.flagsToString(flags) ?? (flags & utils.sftp.OPEN_MODE.WRITE ? 'r+' : 'r');
+        const fd = openSync(local(filename), mode, attrs.mode ?? 0o666);
+        descriptors.add(fd);
+        handles.set(++nextHandle, fd);
+        const handle = Buffer.alloc(4);
+        handle.writeUInt32BE(nextHandle);
+        sftp.handle(reqId, handle);
+      }));
+      sftp.on('READ', (reqId, handle, offset, length) => void reply(reqId, { op: 'read', offset }, () => {
+        const buffer = Buffer.alloc(length);
+        const bytesRead = readSync(descriptor(handle), buffer, 0, length, offset);
+        if (bytesRead) sftp.data(reqId, buffer.subarray(0, bytesRead));
+        else sftp.status(reqId, STATUS_CODE.EOF);
+      }));
+      sftp.on('WRITE', (reqId, handle, offset, data) => void reply(reqId, { op: 'write', offset }, () => {
+        writeSync(descriptor(handle), data, 0, data.length, offset);
+        sftp.status(reqId, STATUS_CODE.OK);
+      }));
+      sftp.on('FSTAT', (reqId, handle) => void reply(reqId, undefined, () => {
+        const stats = fstatSync(descriptor(handle));
+        sftp.attrs(reqId, { mode: stats.mode, uid: 0, gid: 0, size: stats.size, atime: Math.floor(stats.atimeMs / 1000), mtime: Math.floor(stats.mtimeMs / 1000) });
+      }));
+      sftp.on('CLOSE', (reqId, handle) => void reply(reqId, undefined, () => {
+        const fd = descriptor(handle);
+        handles.delete(handle.readUInt32BE(0));
+        descriptors.delete(fd);
+        closeSync(fd);
+        sftp.status(reqId, STATUS_CODE.OK);
+      }));
+      sftp.on('REMOVE', (reqId, path) => void reply(reqId, undefined, () => {
+        unlinkSync(local(path));
+        sftp.status(reqId, STATUS_CODE.OK);
+      }));
+      sftp.on('REALPATH', (reqId, path) => void reply(reqId, undefined, () => {
+        sftp.name(reqId, [{ filename: posix.resolve(home, path), longname: '', attrs: {} as Attributes }]);
+      }));
+    })));
+  });
+  return {
+    ...server,
+    get connections() { return connections; },
+    async close() {
+      await server.close();
+      // Windows keeps a temporary root busy while any served descriptor stays open.
+      for (const fd of descriptors) closeSync(fd);
+      descriptors.clear();
     },
   };
 }

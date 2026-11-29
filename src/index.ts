@@ -6,7 +6,7 @@ import { z } from 'zod';
 import { StdioServerTransport } from '@modelcontextprotocol/sdk/server/stdio.js';
 import { readFile } from 'fs/promises';
 import { SSHConnectionManager, type SSHConfig } from './connection';
-import { RemoteSession, defaultCleanupAge, defaultResultAge, type ExecutionOutcome } from './remote';
+import { RemoteSession, defaultCleanupAge, defaultResultAge, type ExecutionOutcome, type TaskOutcome, type TransferOutcome } from './remote';
 
 export { SSHConnectionManager, type SSHConfig } from './connection';
 export { createSudoExecution, type SudoExecution } from './remote';
@@ -274,9 +274,24 @@ function toolResult(result: ExecutionOutcome) {
   };
 }
 
+function transferResult(result: TransferOutcome) {
+  if (!('status' in result)) {
+    return { content: [{ type: 'text' as const, text: `${result.direction === 'upload' ? 'Uploaded' : 'Downloaded'} ${result.bytes} bytes to ${result.path}` }] };
+  }
+  const progress = `${result.transferred}${result.size === undefined ? '' : ` of ${result.size}`} bytes`;
+  return {
+    content: [{ type: 'text' as const, text: `Running; transferred ${progress}; next: wait(${JSON.stringify({ taskId: result.taskId })})` }],
+    structuredContent: { status: result.status, taskId: result.taskId, transferred: result.transferred, ...(result.size === undefined ? {} : { size: result.size }) },
+  };
+}
+
+function taskResult(result: TaskOutcome) {
+  return 'direction' in result ? transferResult(result) : toolResult(result);
+}
+
 export function createServer(
   config: RuntimeConfig,
-  execution: Pick<RemoteSession, 'execute' | 'wait'>,
+  execution: Pick<RemoteSession, 'execute' | 'wait' | 'transfer'>,
 ): McpServer {
   // decision: register tools once against an execution boundary; not launch SSH for protocol-only tests because command execution has its own native coverage.
   const server = new McpServer({
@@ -327,14 +342,32 @@ export function createServer(
       }
     );
   }
+  // decision: copy files between local and remote paths over SFTP; not return or accept content because files must not pass through model context.
+  const transferFields = {
+    localPath: z.string().min(1).describe('File path on the MCP server host; relative paths use the server working directory'),
+    remotePath: z.string().min(1).describe('Remote file path; ~/ and relative paths use the SSH account home. Windows accepts C:/ style paths'),
+    ...(config.disableSudo ? {} : { sudo: z.boolean().optional().describe('Linux only: copy as root with the sudo-exec elevation, staging content in the task directory') }),
+    waitMs,
+  };
+  for (const direction of ['upload', 'download'] as const) {
+    server.tool(
+      direction,
+      direction === 'upload'
+        ? 'Upload a local file to the remote host over SFTP, replacing the remote file in place. If still running, use wait with the returned taskId; do not resubmit.'
+        : 'Download a remote file over SFTP, replacing the local file. If still running, use wait with the returned taskId; do not resubmit.',
+      transferFields,
+      async ({ localPath, remotePath, sudo, waitMs }, extra) =>
+        transferResult(await execution.transfer({ direction, localPath, remotePath, sudo: sudo === true }, waitMs ?? config.timeout, extra.signal)),
+    );
+  }
   server.tool(
     'wait',
-    'Continue an exec or sudo-exec task and return new output. Repeat wait while running; never starts a new command.',
+    'Continue an exec, sudo-exec, upload or download task and return new output or progress. Repeat wait while running; never starts a new command or transfer.',
     {
-      taskId: z.string().min(1).describe('Task ID returned by exec, sudo-exec or wait'),
+      taskId: z.string().min(1).describe('Task ID returned by exec, sudo-exec, upload, download or wait'),
       waitMs,
     },
-    async ({ taskId, waitMs }, extra) => toolResult(await execution.wait(taskId, waitMs ?? config.timeout, extra.signal)),
+    async ({ taskId, waitMs }, extra) => taskResult(await execution.wait(taskId, waitMs ?? config.timeout, extra.signal)),
   );
   return server;
 }
@@ -364,6 +397,10 @@ async function main() {
     async wait(taskId, waitMs, signal) {
       const manager = await getConnectionManager();
       return getSession(manager).wait(taskId, waitMs, signal);
+    },
+    async transfer(request, waitMs, signal) {
+      const manager = await getConnectionManager();
+      return getSession(manager).transfer(request, waitMs, AbortSignal.any([lifetime.signal, ...(signal ? [signal] : [])]));
     },
   });
   const transport = new StdioServerTransport();

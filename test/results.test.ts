@@ -4,7 +4,7 @@ import { tmpdir } from 'os';
 import { join } from 'path';
 import type { Client } from '@modelcontextprotocol/sdk/client/index.js';
 import { resolveRuntimeConfig } from '../src/index';
-import type { ExecutionResult } from '../src/remote';
+import type { ExecutionResult, TransferRequest } from '../src/remote';
 import { quoteShell } from '../src/protocol';
 import { connectMcpServer, startMcpServer } from './mcp-fixture';
 import { startShellServer } from './ssh-fixture';
@@ -24,13 +24,18 @@ describe('MCP tool results', () => {
   });
   afterEach(async () => { await client?.close(); });
 
-  it('publishes command arguments and a separate task continuation tool', async () => {
+  it('publishes command and transfer arguments and a separate task continuation tool', async () => {
     const { tools } = await client.listTools();
-    expect(tools.map(tool => tool.name).sort()).toEqual(['exec', 'sudo-exec', 'wait']);
+    expect(tools.map(tool => tool.name).sort()).toEqual(['download', 'exec', 'sudo-exec', 'upload', 'wait']);
     for (const name of ['exec', 'sudo-exec']) {
       const schema = tools.find(tool => tool.name === name)!.inputSchema;
       expect(Object.keys(schema.properties!).sort()).toEqual(['command', 'description', 'waitMs']);
       expect(schema.required).toEqual(['command']);
+    }
+    for (const name of ['upload', 'download']) {
+      const schema = tools.find(tool => tool.name === name)!.inputSchema;
+      expect(Object.keys(schema.properties!).sort()).toEqual(['localPath', 'remotePath', 'sudo', 'waitMs']);
+      expect(schema.required!.sort()).toEqual(['localPath', 'remotePath']);
     }
     const schema = tools.find(tool => tool.name === 'wait')!.inputSchema;
     expect(Object.keys(schema.properties!).sort()).toEqual(['taskId', 'waitMs']);
@@ -111,6 +116,32 @@ describe('MCP task continuation', () => {
       expect(text(completed)[2].endsWith('failure\n')).toBe(true);
       expect(runs).toEqual([{ command: 'business-command', waitMs: 25 }]);
       expect(waits).toEqual([{ taskId, waitMs: config.timeout }, { taskId, waitMs: 0 }]);
+    } finally {
+      await client.close();
+    }
+  });
+
+  it('routes a running transfer to wait and reports the completed copy without file content', async () => {
+    const config = resolveRuntimeConfig({}, {});
+    const taskId = 'synthetic-transfer';
+    const transfers: { request: TransferRequest; waitMs: number }[] = [];
+    const client = await connectMcpServer(config, async () => { throw new Error('Unexpected command'); }, async id => (
+      { direction: 'upload', bytes: 4096, path: `/srv/${id}` }
+    ), async (request, waitMs) => {
+      transfers.push({ request, waitMs });
+      return { status: 'running', taskId, direction: request.direction, transferred: 1024, size: 4096 };
+    });
+    try {
+      const running = await client.callTool({ name: 'upload', arguments: { localPath: 'local.bin', remotePath: '/srv/file', sudo: true } });
+      expect(running.isError).not.toBe(true);
+      expect(running.structuredContent).toEqual({ status: 'running', taskId, transferred: 1024, size: 4096 });
+      expect(transfers).toEqual([{ request: { direction: 'upload', localPath: 'local.bin', remotePath: '/srv/file', sudo: true }, waitMs: config.timeout }]);
+
+      const completed = await client.callTool({ name: 'wait', arguments: { taskId, waitMs: 0 } });
+      expect(completed.isError).not.toBe(true);
+      expect(completed.structuredContent).toBeUndefined();
+      expect(text(completed)).toHaveLength(1);
+      expect(text(completed)[0]).toMatch(/\b4096\b.*\/srv\/synthetic-transfer$/);
     } finally {
       await client.close();
     }

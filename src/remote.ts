@@ -1,10 +1,12 @@
 import { randomUUID } from 'crypto';
+import { resolve } from 'path';
 import { StringDecoder } from 'string_decoder';
 import { setTimeout as delay } from 'timers/promises';
 import { SSHConnectionManager, isRecoverable, waitFor } from './connection';
 import { linuxControl } from './linux';
 import { windowsControl } from './windows';
 import { parseControlResponse, type ControlRequest, type ControlResponse } from './protocol';
+import { download, elevatedDownload, elevatedUpload, upload, type TransferProgress } from './transfer';
 
 export const defaultCleanupAge = 24 * 60 * 60 * 1000;
 export const defaultResultAge = 24 * 60 * 60 * 1000;
@@ -43,6 +45,40 @@ export interface RunningExecution {
 }
 
 export type ExecutionOutcome = ExecutionResult | RunningExecution;
+
+export interface TransferRequest {
+  direction: 'upload' | 'download';
+  localPath: string;
+  remotePath: string;
+  sudo?: boolean;
+}
+
+export interface TransferResult {
+  direction: 'upload' | 'download';
+  bytes: number;
+  path: string;
+}
+
+export interface RunningTransfer {
+  status: 'running';
+  taskId: string;
+  direction: 'upload' | 'download';
+  transferred: number;
+  size?: number;
+}
+
+export type TransferOutcome = TransferResult | RunningTransfer;
+export type TaskOutcome = ExecutionOutcome | TransferOutcome;
+
+class TransferTask {
+  readonly progress: TransferProgress = { transferred: 0 };
+  done!: Promise<void>;
+  result?: TransferResult;
+  error?: unknown;
+  readers = 0;
+
+  constructor(readonly id: string, readonly direction: TransferRequest['direction'], public expiresAt: number) {}
+}
 
 class Task {
   owner?: ControlRequest;
@@ -135,6 +171,7 @@ export class RemoteSession {
   private readonly cleanupAge: number;
   private readonly resultAge: number;
   private readonly tasks = new Map<string, Task>();
+  private readonly transfers = new Map<string, TransferTask>();
   private readonly lifecycle = new AbortController();
   private readonly lifetime: AbortSignal;
 
@@ -147,6 +184,9 @@ export class RemoteSession {
     this.heartbeat = setInterval(() => {
       for (const task of this.tasks.values()) {
         if (!task.readers && task.expiresAt <= Date.now()) this.releaseTask(task);
+      }
+      for (const task of this.transfers.values()) {
+        if (!task.readers && task.expiresAt <= Date.now()) this.transfers.delete(task.id);
       }
       if (this.heartbeatPending || this.disposed || !this.directory) return;
       this.heartbeatPending = true;
@@ -256,14 +296,86 @@ export class RemoteSession {
     return waitFor(this.suInitialization, signal);
   }
 
+  private nextTaskId(): string {
+    return `${String(++this.sequence).padStart(10, '0')}-${randomUUID()}`;
+  }
+
   async execute(command: string, waitMs: number, options: { stdin?: string; sudo?: boolean; signal?: AbortSignal } = {}): Promise<ExecutionOutcome> {
     if (this.isClosed()) throw new Error('Remote task session is closed');
     options.signal?.throwIfAborted();
-    const task = new Task(`${String(++this.sequence).padStart(10, '0')}-${randomUUID()}`, Date.now() + this.resultAge);
+    const task = new Task(this.nextTaskId(), Date.now() + this.resultAge);
     this.tasks.set(task.id, task);
     // Submission belongs to the task: an expired or canceled waiter must not interrupt an uncertain start.
     task.ready = this.submit(task, command, options).catch(error => { task.error = error; });
-    return this.wait(task.id, waitMs, options.signal);
+    return this.waitExecution(task.id, waitMs, options.signal);
+  }
+
+  async transfer(request: TransferRequest, waitMs: number, signal?: AbortSignal): Promise<TransferOutcome> {
+    if (this.isClosed()) throw new Error('Remote task session is closed');
+    signal?.throwIfAborted();
+    const task = new TransferTask(this.nextTaskId(), request.direction, Date.now() + this.resultAge);
+    this.transfers.set(task.id, task);
+    // The transfer belongs to the session: waiter cancellation and handle expiry end waiting, not copying.
+    task.done = this.runTransfer(task, request).then(result => { task.result = result; }, error => { task.error = error; });
+    return this.waitTransfer(task, waitMs, signal);
+  }
+
+  private async runTransfer(task: TransferTask, request: TransferRequest): Promise<TransferResult> {
+    const signal = this.lifetime;
+    const { direction, remotePath } = request;
+    // Local paths belong to the MCP server host; reporting the absolute path shows where a relative path landed.
+    const localPath = resolve(request.localPath);
+    if (!request.sudo) {
+      const bytes = direction === 'upload'
+        ? await upload(this.manager, localPath, remotePath, task.progress, signal)
+        : await download(this.manager, remotePath, localPath, task.progress, signal);
+      return { direction, bytes, path: direction === 'upload' ? remotePath : localPath };
+    }
+    await this.initialize(signal);
+    if (this.platform !== 'linux') throw new Error('sudo transfers require a Linux host');
+    const elevation = {
+      // The instance directory is private task state, removed with the instance when an uncertain copy leaves it behind.
+      staging: `${this.directory}/transfer-${task.id}`,
+      run: async (command: string) => {
+        const outcome = await this.execute(command, 0, { sudo: true, signal });
+        if ('status' in outcome) throw new Error('Elevated copy did not complete');
+        return outcome;
+      },
+    };
+    const result = direction === 'upload'
+      ? await elevatedUpload(this.manager, localPath, remotePath, elevation, task.progress, signal)
+      : await elevatedDownload(this.manager, remotePath, localPath, elevation, task.progress, signal);
+    return { direction, ...result };
+  }
+
+  private async waitTransfer(task: TransferTask, waitMs: number, signal?: AbortSignal): Promise<TransferOutcome> {
+    if (!task.readers && task.expiresAt <= Date.now()) {
+      this.transfers.delete(task.id);
+      throw new Error('Task is unavailable: already collected, expired, or from another MCP instance');
+    }
+    const window = new AbortController();
+    const timer = waitMs > 0 ? setTimeout(() => window.abort(), waitMs) : undefined;
+    const waiting = AbortSignal.any([this.lifetime, window.signal, ...(signal ? [signal] : [])]);
+    task.readers += 1;
+    task.expiresAt = Date.now() + this.resultAge;
+    try {
+      await waitFor(task.done, waiting);
+      if (!this.transfers.delete(task.id)) throw new Error('Task is no longer available');
+      if (task.error) throw task.error;
+      return task.result!;
+    } catch (error) {
+      this.lifetime.throwIfAborted();
+      signal?.throwIfAborted();
+      if (window.signal.aborted && this.transfers.has(task.id)) {
+        const { transferred, size } = task.progress;
+        return { status: 'running', taskId: task.id, direction: task.direction, transferred, ...(size === undefined ? {} : { size }) };
+      }
+      throw error;
+    } finally {
+      if (timer) clearTimeout(timer);
+      task.readers -= 1;
+      task.expiresAt = Date.now() + this.resultAge;
+    }
   }
 
   private async submit(task: Task, command: string, options: { stdin?: string; sudo?: boolean }): Promise<void> {
@@ -284,7 +396,13 @@ export class RemoteSession {
     }
   }
 
-  async wait(taskId: string, waitMs: number, signal?: AbortSignal): Promise<ExecutionOutcome> {
+  async wait(taskId: string, waitMs: number, signal?: AbortSignal): Promise<TaskOutcome> {
+    if (this.isClosed()) throw new Error('Remote task session is closed');
+    const transfer = this.transfers.get(taskId);
+    return transfer ? this.waitTransfer(transfer, waitMs, signal) : this.waitExecution(taskId, waitMs, signal);
+  }
+
+  private async waitExecution(taskId: string, waitMs: number, signal?: AbortSignal): Promise<ExecutionOutcome> {
     if (this.isClosed()) throw new Error('Remote task session is closed');
     const task = this.tasks.get(taskId);
     if (!task || (!task.readers && task.expiresAt <= Date.now())) {
@@ -399,6 +517,7 @@ export class RemoteSession {
     this.lifecycle.abort();
     if (this.heartbeat) clearInterval(this.heartbeat);
     this.tasks.clear();
+    this.transfers.clear();
     if (!this.directory || !this.manager.isConnected()) return;
     const signal = AbortSignal.any([this.manager.signal, AbortSignal.timeout(5000)]);
     try {

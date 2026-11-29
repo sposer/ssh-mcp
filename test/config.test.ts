@@ -226,7 +226,9 @@ describe('runtime configuration', () => {
       SSH_MCP_DISABLE_SUDO: 'true',
     }));
     try {
-      expect((await client.listTools()).tools.map(tool => tool.name).sort()).toEqual(['exec', 'wait']);
+      const { tools } = await client.listTools();
+      expect(tools.map(tool => tool.name).sort()).toEqual(['download', 'exec', 'upload', 'wait']);
+      for (const name of ['upload', 'download']) expect(tools.find(tool => tool.name === name)!.inputSchema.properties).not.toHaveProperty('sudo');
       expect((await client.callTool({ name: 'exec', arguments: { command: '123456' } })).isError).toBe(true);
     } finally {
       await client.close();

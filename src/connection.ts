@@ -1,6 +1,6 @@
 import { Client } from 'ssh2';
 import { setTimeout as delay } from 'timers/promises';
-import type { ClientChannel, ConnectConfig } from 'ssh2';
+import type { ClientChannel, ConnectConfig, SFTPWrapper } from 'ssh2';
 import type { ControlCommand } from './protocol';
 
 export interface SSHConfig {
@@ -328,6 +328,62 @@ export class SSHConnectionManager {
         });
       } catch (error) {
         failCommandError(error);
+      }
+    });
+  }
+
+  async sftp(signal?: AbortSignal): Promise<SFTPWrapper> {
+    const operationSignal = signal ? AbortSignal.any([signal, this.signal]) : this.signal;
+    if (operationSignal.aborted) throw abortError();
+    const connection = this.conn;
+    if (!connection || !this.isConnected()) {
+      throw new SSHTransportError('SSH connection is not available');
+    }
+
+    return await new Promise<SFTPWrapper>((resolve, reject) => {
+      let settled = false;
+      const cleanup = () => {
+        operationSignal.removeEventListener('abort', onAbort);
+        connection.removeListener('error', onConnectionError);
+        connection.removeListener('end', onConnectionEnd);
+        connection.removeListener('close', onConnectionClose);
+      };
+      const rejectOnce = (error: Error) => {
+        if (settled) return;
+        settled = true;
+        cleanup();
+        reject(error);
+      };
+      const onAbort = () => rejectOnce(abortError());
+      const onConnectionError = (error: Error) => rejectOnce(createTransportError(error));
+      const onConnectionEnd = () => rejectOnce(new SSHTransportError('SSH connection ended while opening SFTP'));
+      const onConnectionClose = () => rejectOnce(new SSHTransportError('SSH connection closed while opening SFTP'));
+
+      operationSignal.addEventListener('abort', onAbort, { once: true });
+      connection.on('error', onConnectionError);
+      connection.once('end', onConnectionEnd);
+      connection.once('close', onConnectionClose);
+
+      try {
+        connection.sftp((error: Error | undefined, sftp: SFTPWrapper) => {
+          if (settled) {
+            if (sftp) {
+              try { sftp.end(); } catch { /* channel may already be closed */ }
+            }
+            return;
+          }
+          if (error) {
+            rejectOnce(isRecoverable(error) || !this.isConnected() || this.conn !== connection ? createTransportError(error) : asError(error));
+            return;
+          }
+          // Request callbacks carry SFTP failures; a fatal protocol event also fails every pending request.
+          sftp.on('error', (sftpError: Error) => console.error(`SFTP channel error: ${sftpError.message}`));
+          settled = true;
+          cleanup();
+          resolve(sftp);
+        });
+      } catch (error) {
+        rejectOnce(isRecoverable(error) || !this.isConnected() ? createTransportError(error) : asError(error));
       }
     });
   }

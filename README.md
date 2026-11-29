@@ -30,6 +30,7 @@ This fork is distributed as `@craft/ssh-mcp` through Gitea Registry. It is based
 
 - MCP-compliant server exposing SSH capabilities
 - Execute shell commands on remote Linux and Windows systems
+- Upload and download single files over SFTP without passing their content through the model
 - Secure authentication via password or SSH key
 - Built and executed with Bun, TypeScript, and the official MCP SDK
 - Unlimited recovery of transient SSH transport failures with capped retry backoff
@@ -55,11 +56,29 @@ This fork is distributed as `@craft/ssh-mcp` through Gitea Registry. It is based
     - For persistent root access, configure `suPassword` instead to establish a root shell
     - The tool is not registered when sudo support is disabled
 
-- `wait`: Continue either tool's task without running the command again
+- `upload`: Copy a file from the MCP server host to the remote host over SFTP
+  - **Parameters:**
+    - `localPath` (required): Source file on the MCP server host; relative paths use the server's working directory
+    - `remotePath` (required): Destination file; `~/...` and relative paths use the SSH account home, and Windows accepts `C:/...` paths
+    - `sudo` (optional): Linux only; write the destination as root through the `sudo-exec` elevation
+    - `waitMs` (optional): How long to wait for completion; defaults to `timeout`, with `0` waiting indefinitely
+
+- `download`: Copy a remote file to the MCP server host over SFTP
+  - **Parameters:**
+    - `localPath` (required): Destination file on the MCP server host, resolved like `upload`
+    - `remotePath` (required): Source file, resolved like `upload`
+    - `sudo` (optional): Linux only; read the source as root through the `sudo-exec` elevation
+    - `waitMs` (optional): How long to wait for completion; defaults to `timeout`, with `0` waiting indefinitely
+
+Both transfer tools copy one regular file and do not create parent directories. The destination is created or overwritten in place. Completion returns `Uploaded <bytes> bytes to <path>` or `Downloaded <bytes> bytes to <path>`. The `sudo` parameter is not offered when sudo support is disabled.
+
+- `wait`: Continue any tool's task without running the command or transfer again
   - `taskId` (required): The handle returned by a running task
-  - `waitMs` (optional): The same waiting window used by the execution tools
+  - `waitMs` (optional): The same waiting window used by the other tools
 
 If a waiting window ends before completion, the result is successful and starts with `Running; next: wait({"taskId":"…"})`, followed by any new stdout and stderr. `structuredContent` contains only `status: "running"` and `taskId`. Call `wait` until the command finishes; do not repeat `exec` or `sudo-exec`. Each response contains only output not returned previously, and completion uses the normal exit-code result.
+
+A running transfer reports `Running; transferred <bytes> of <size> bytes; next: wait({"taskId":"…"})`, omitting `of <size>` when the source size is unknown. Its `structuredContent` adds `transferred` and, when known, `size`. Call `wait` until the transfer finishes; do not repeat `upload` or `download`.
 
 Command length and default wait settings are documented in [Client Setup](#client-setup). Set `--maxChars=none`, `--maxChars=0`, or `SSH_MCP_MAX_CHARS=none` to remove the default 1000-character command limit. Host shell limits still apply. See [Recovery and Remote State](#recovery-and-remote-state) for task retention, cancellation and cleanup.
 
@@ -110,7 +129,7 @@ Startup configuration can be provided through command-line arguments or environm
 | sudo password | `--sudoPassword` | `SSH_MCP_SUDO_PASSWORD` | None |
 | Default wait window | `--timeout` | `SSH_MCP_TIMEOUT` | `10000` |
 | Maximum command length | `--maxChars` | `SSH_MCP_MAX_CHARS` | `1000` |
-| Disable `sudo-exec` | `--disableSudo` | `SSH_MCP_DISABLE_SUDO` | `false` |
+| Disable `sudo-exec` and sudo transfers | `--disableSudo` | `SSH_MCP_DISABLE_SUDO` | `false` |
 | Remote task root | `--stateDir` | `SSH_MCP_STATE_DIR` | `~/.local/ssh-mcp/tasks` |
 | Orphan retention | `--cleanupAge` | `SSH_MCP_CLEANUP_AGE` | `86400000` |
 | Uncollected task retention | `--resultAge` | `SSH_MCP_RESULT_AGE` | `86400000` |
@@ -278,6 +297,14 @@ Idle tasks are not polled for output. `resultAge` is a positive millisecond rete
 
 This is not a transaction over arbitrary shell side effects. After a host reboot, a worker crash or loss of its task records, an uncertain task is reported without replay. Inspect the remote effects before issuing a new tool call. Handles belong to the running MCP process; restarting it creates a new instance and does not resume previous tasks.
 
+### File transfers
+
+Each `upload` or `download` call creates a separate transfer task whose handle follows the same waiting-window and `resultAge` rules as commands. The copy runs in the MCP server process over an SFTP channel, so a reached window, waiter cancellation or handle expiry ends only the wait, while stopping the MCP server stops the copy. Data moves in 32 KiB requests with bounded parallelism. After a transient SSH failure, the transfer reconnects and continues from the last contiguous confirmed offset without truncating data already written.
+
+The destination is written in place instead of through a temporary file and rename, so an existing file keeps its owner, mode, hard links and symlink target. A failed or interrupted transfer can leave a partially written destination. A download opens the local file only after the remote source opens, so a missing source leaves the local file unchanged. Downloads read until end of file and use the reported size only as progress, so `/proc` files and growing files copy their actual content. An upload fails if the local file shrinks during the copy.
+
+With `sudo`, the SSH account stages content in a private `0600` file in the instance's task directory, and the elevated shell copies it with `cat` to or from the target. An existing root-owned destination keeps its owner and mode. Relative and `~/...` paths still refer to the SSH account home. The staging file is deleted after the copy; a file left by an interrupted transfer is removed with the instance.
+
 ### Host footprint and cleanup
 
 The task root is under the SSH account's home on both Linux and Windows. `stateDir` replaces that root and accepts an absolute path or `~/...`. Instances use separate UUID directories, with task directories beneath them; a new SSH connection does not invalidate another instance.
@@ -290,6 +317,7 @@ Heartbeats protect live instances. Initialization and completed-task cleanup opp
 
 - Linux requires `/proc` and native shell tools including `flock`, `setsid`, `nohup`, `base64`, `tail`, `head` and `stat`. Persistent `suPassword` sessions additionally require util-linux `script`; they preserve an interactive PTY, current directory and exported shell variables across calls.
 - On systemd hosts, the launcher uses a transient system scope when already authorized, or an already-lingering user scope. It preserves cwd, environment and stdin and never enables lingering or modifies logind settings. Without an available independent manager, native detached processes remain subject to the host's logout cleanup policy. If that policy terminates a worker, the completion record is uncertain and the command is not replayed.
+- File transfers require the SSH server's SFTP subsystem. Transfers with `sudo` are Linux only and run `sh`, `cat` and `rm` through the configured sudo or su elevation.
 - Windows requires Windows PowerShell 5.1 or newer, local CIM `Win32_Process.Create` access and native cross-session mutex support for the SSH account. An independent CIM monitor runs the configured OpenSSH default shell and retains output outside the SSH channel. No scheduled task, service, extra port or global shell setting is installed. Control data travels through stdin, avoiding cmd's 8191-character control-command limit; the business shell and process environment retain their own native limits.
 
 ## Development
@@ -320,7 +348,7 @@ bun run build
 bun test
 ```
 
-The default suite tests configuration, shared MCP tool registration and results through the SDK's in-memory transport, and SSH transport behavior against an in-process ssh2 fixture. It does not spawn subprocesses or local shells.
+The default suite tests configuration, shared MCP tool registration and results through the SDK's in-memory transport, and SSH transport and file-transfer behavior against an in-process ssh2 fixture with an SFTP subsystem. It does not spawn subprocesses or local shells.
 
 Run the process and native-controller integration suite explicitly:
 
@@ -328,7 +356,7 @@ Run the process and native-controller integration suite explicitly:
 bun run test:native
 ```
 
-This includes the default suite plus real stdio startup, command execution, recovery and cleanup. Native Windows tests run on Windows through cmd, PowerShell and CIM without console windows. Linux file-protocol tests run locally on Linux or through an explicitly selected Docker container. Live SSH tests require a disposable target selected with `SSH_MCP_TEST_CONTAINER`, `SSH_HOST`, `SSH_PORT`, `SSH_USER` and `SSH_PASSWORD`; su/sudo preparation modifies only that container. Do not select a production container.
+This includes the default suite plus real stdio startup, command execution, recovery and cleanup. Native Windows tests run on Windows through cmd, PowerShell and CIM without console windows. Linux file-protocol tests run locally on Linux or through an explicitly selected Docker container. Live SSH tests require a disposable target selected with `SSH_MCP_TEST_CONTAINER`, `SSH_HOST`, `SSH_PORT`, `SSH_USER` and `SSH_PASSWORD`; su/sudo preparation modifies only that container. Live transfer tests use the container's OpenSSH SFTP subsystem and check content and ownership through `docker exec`. Do not select a production container.
 
 To exercise the Linux integration path with a disposable LinuxServer OpenSSH container, prepare its native PTY utility and select it explicitly:
 
@@ -341,7 +369,7 @@ SSH_MCP_TEST_CONTAINER="$TEST_CONTAINER" SSH_HOST=127.0.0.1 SSH_PORT="$TEST_PORT
 
 Set `TEST_CONTAINER` and `TEST_PORT` to the container and mapped port you created.
 
-Both CI platform jobs run `test:native`; the Linux job owns its disposable SSH service, and the Windows job covers native recovery. Linux socket-loss tests use real OpenSSH. Local Windows recovery tests use native CIM workers behind an ssh2 server and cmd entrypoint; they do not substitute for an actual Windows OpenSSH server's session/job-object integration test. The systemd adapter's argv and runner behavior are tested at the native manager boundary; full logind logout testing needs a systemd host.
+Both CI platform jobs run `test:native`; the Linux job owns its disposable SSH service, and the Windows job covers native recovery. Linux socket-loss tests use real OpenSSH. Local Windows recovery tests use native CIM workers behind an ssh2 server and cmd entrypoint; they do not substitute for an actual Windows OpenSSH server's session/job-object integration test. Windows SFTP transfers, including `C:/...` paths, have no live test. The systemd adapter's argv and runner behavior are tested at the native manager boundary; full logind logout testing needs a systemd host.
 
 You can use the [MCP Inspector](https://modelcontextprotocol.io/docs/tools/inspector) for visual debugging of this MCP Server:
 
