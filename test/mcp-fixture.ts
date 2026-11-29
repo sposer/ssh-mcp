@@ -1,19 +1,21 @@
 import { spawn } from 'child_process';
+import { mkdtemp, rm, writeFile } from 'fs/promises';
+import { tmpdir } from 'os';
 import { join } from 'path';
 import { Client } from '@modelcontextprotocol/sdk/client/index.js';
 import { InMemoryTransport } from '@modelcontextprotocol/sdk/inMemory.js';
 import { StdioServerTransport } from '@modelcontextprotocol/sdk/server/stdio.js';
-import { createServer, type RuntimeConfig } from '../src/index';
-import type { ExecutionOutcome, RemoteSession } from '../src/remote';
+import { createServer, type Execution, type RuntimeConfig } from '../src/index';
+import type { ExecutionOutcome } from '../src/remote';
 
 export async function connectMcpServer(
   config: RuntimeConfig,
-  run: (command: string, options: NonNullable<Parameters<RemoteSession['execute']>[2]> & { waitMs: number }) => Promise<ExecutionOutcome>,
-  wait: RemoteSession['wait'] = async taskId => { throw new Error(`Unknown task: ${taskId}`); },
-  transfer: RemoteSession['transfer'] = async request => { throw new Error(`Unexpected ${request.direction}`); },
+  run: (command: string, options: NonNullable<Parameters<Execution['execute']>[3]> & { target: string; waitMs: number }) => Promise<ExecutionOutcome>,
+  wait: Execution['wait'] = async taskId => { throw new Error(`Unknown task: ${taskId}`); },
+  transfer: Execution['transfer'] = async (_target, request) => { throw new Error(`Unexpected ${request.direction}`); },
 ): Promise<Client> {
   const server = createServer(config, {
-    execute: (command, waitMs, options) => run(command, { ...options, waitMs }),
+    execute: (target, command, waitMs, options = {}) => run(command, { ...options, target, waitMs }),
     wait,
     transfer,
   });
@@ -30,9 +32,13 @@ export async function connectMcpServer(
   }
 }
 
-export async function startMcpServer(args: string[], environment: NodeJS.ProcessEnv = process.env): Promise<Client> {
+// Writes the target file for one server process and removes it when the client closes.
+export async function startMcpServer(config: unknown, environment: NodeJS.ProcessEnv = process.env): Promise<Client> {
+  const directory = await mkdtemp(join(tmpdir(), 'ssh-mcp-targets-'));
+  const configPath = join(directory, 'targets.json');
+  await writeFile(configPath, JSON.stringify(config));
   // decision: own the child and reuse the SDK's stream transport; not StdioClientTransport because SDK 1.17.5 cannot request windowsHide and close() does not wait for process exit.
-  const child = spawn(process.execPath, [join(process.cwd(), 'src', 'index.ts'), ...args], {
+  const child = spawn(process.execPath, [join(process.cwd(), 'src', 'index.ts'), `--config=${configPath}`], {
     env: { ...environment, SSH_MCP_TEST: '1' },
     stdio: ['pipe', 'pipe', 'pipe'],
     windowsHide: true,
@@ -61,6 +67,7 @@ export async function startMcpServer(args: string[], environment: NodeJS.Process
     } finally {
       clearTimeout(timer);
       await closeClient();
+      await rm(directory, { recursive: true, force: true });
     }
   })();
   try {

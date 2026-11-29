@@ -1,6 +1,6 @@
 import { describe, expect, it } from 'bun:test';
 import { McpError } from '@modelcontextprotocol/sdk/types.js';
-import { parseArgv, resolveRuntimeConfig, sanitizeCommand } from '../src/index';
+import { parseConfig, sanitizeCommand } from '../src/index';
 import { connectMcpServer } from './mcp-fixture';
 
 describe('command validation', () => {
@@ -15,11 +15,12 @@ describe('command validation', () => {
     }
   });
 
-  for (const [value, limit] of [
-    [undefined, 1000], ['50', 50], ['none', Infinity], ['0', Infinity], ['-1', Infinity], ['invalid', 1000],
-  ] as const) {
+  for (const [value, limit] of [[undefined, 1000], [50, 50], [0, Infinity]] as const) {
     it(`applies maxChars=${value ?? 'default'} to both MCP tools before execution`, async () => {
-      const config = resolveRuntimeConfig(parseArgv(value === undefined ? [] : [`--maxChars=${value}`]), {});
+      const config = parseConfig({
+        ...(value === undefined ? {} : { maxChars: value }),
+        targets: { web: { host: 'example.com', user: 'test' } },
+      }, process.cwd());
       expect(config.maxChars).toBe(limit);
       const executed: string[] = [];
       const client = await connectMcpServer(config, async command => {

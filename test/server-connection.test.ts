@@ -11,15 +11,18 @@ const testServerPath = join(process.cwd(), 'src', 'index.ts');
 describe.skipIf(!nativeTests)('MCP server connection lifecycle', () => {
   it('shares one manager across concurrent cold-start tool calls and removes its idle instance on EOF', async () => {
     const home = await mkdtemp(join(tmpdir(), 'ssh-mcp-connection-'));
-    const privateKeyPath = join(home, 'id_rsa');
+    const configPath = join(home, 'targets.json');
     const stateDir = join(home, 'tasks');
     let connectionCount = 0;
     const sshServer = await startShellServer({ home, onConnection: () => { connectionCount += 1; } });
-    await writeFile(privateKeyPath, sshServer.privateKeyPem);
-    const child = spawn(process.execPath, [
-      testServerPath, '--host=127.0.0.1', `--port=${sshServer.port}`, '--user=test',
-      `--key=${privateKeyPath}`, '--timeout=60000', `--stateDir=${stateDir}`,
-    ], { stdio: ['pipe', 'pipe', 'pipe'], windowsHide: true, env: { ...process.env, SSH_MCP_TEST: '1' } });
+    await writeFile(join(home, 'id_rsa'), sshServer.privateKeyPem);
+    await writeFile(configPath, JSON.stringify({
+      timeout: 60000,
+      targets: { local: { host: '127.0.0.1', port: sshServer.port, user: 'test', key: 'id_rsa', stateDir } },
+    }));
+    const child = spawn(process.execPath, [testServerPath, `--config=${configPath}`], {
+      stdio: ['pipe', 'pipe', 'pipe'], windowsHide: true, env: { ...process.env, SSH_MCP_TEST: '1' },
+    });
     const closed = new Promise<number | null>(resolve => child.once('close', resolve));
     try {
       const responses = await new Promise<any[]>((resolve, reject) => {

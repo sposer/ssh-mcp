@@ -2,11 +2,11 @@
 
 ## 项目与代码所有者
 
-这是通过 stdio 提供 `exec`、`sudo-exec`、`upload`、`download` 和 `wait` 的 MCP 服务，使用 SSH 控制远端 Linux 和 Windows，并经 SFTP 传输单个文件。公开配置和恢复语义见 [README.md](README.md)。
+这是通过 stdio 提供 `exec`、`sudo-exec`、`upload`、`download` 和 `wait` 的 MCP 服务，按 `--config` 目标文件使用 SSH 控制一个或多个远端 Linux 和 Windows 目标，并经 SFTP 传输单个文件。公开配置和恢复语义见 [README.md](README.md)。
 
 | 路径 | 职责 |
 | --- | --- |
-| `src/index.ts` | CLI 与环境配置、MCP 工具注册、命令校验和结果映射 |
+| `src/index.ts` | 目标文件解析、按目标的会话与 `wait` 路由、MCP 工具注册、命令校验和结果映射 |
 | `src/connection.ts` | SSH 连接生命周期、控制通道、传输错误分类和重连 |
 | `src/remote.ts` | 实例、命令与传输任务身份、提交与续查、等待窗口、结果保留、心跳和清理 |
 | `src/transfer.ts` | SFTP 分块读写、断线续传、远端路径解析和 sudo 暂存复制 |
@@ -29,6 +29,7 @@
 
 ## 行为边界
 
+- 配置只来自 `--config` 目标文件；密钥只以环境变量名引用，不接受明文值。目标名只通过工具的 `target` 枚举暴露，`wait` 按任务所属目标路由
 - 远端默认目录和 `~/...` 展开属于平台控制器，使用远端 SSH 账户的主目录；不要在本机展开远端路径
 - 跨平台共享行为同时更新 Linux、Windows、对应测试和 README，不新增平行实现或第二套配置语义
 - 重连恢复同一实例和任务身份；不能因提交响应丢失而重放业务命令。完成状态不确定时保留已有语义，不自动创建替代任务

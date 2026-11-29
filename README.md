@@ -31,6 +31,7 @@ This fork is distributed as `@craft/ssh-mcp` through Gitea Registry. It is based
 - MCP-compliant server exposing SSH capabilities
 - Execute shell commands on remote Linux and Windows systems
 - Upload and download single files over SFTP without passing their content through the model
+- Several SSH targets, on different hosts or accounts, behind one set of tools
 - Secure authentication via password or SSH key
 - Built and executed with Bun, TypeScript, and the official MCP SDK
 - Unlimited recovery of transient SSH transport failures with capped retry backoff
@@ -39,25 +40,30 @@ This fork is distributed as `@craft/ssh-mcp` through Gitea Registry. It is based
 
 ### Tools
 
+When the server has more than one target, `exec`, `sudo-exec`, `upload` and `download` take a required `target` argument whose allowed values are the configured target names. With a single target the argument is not offered. `wait` needs only the `taskId`; it continues the task on the target that started it.
+
 - `exec`: Execute a shell command on the remote server
   - **Parameters:**
+    - `target` (required with several targets): Configured target name
     - `command` (required): Shell command to execute on the remote SSH server
     - `description` (optional): Optional description of what this command will do (appended as a comment)
     - `waitMs` (optional): How long to wait for completion; defaults to `timeout`, with `0` waiting indefinitely
 
 - `sudo-exec`: Execute a shell command with sudo elevation
   - **Parameters:**
+    - `target` (required with several targets): Configured target name; targets with `disableSudo` are not allowed
     - `command` (required): Shell command to execute as root using sudo
     - `description` (optional): Optional description of what this command will do (appended as a comment)
     - `waitMs` (optional): How long to wait for completion; defaults to `timeout`, with `0` waiting indefinitely
   - **Notes:**
-    - Requires `sudoPassword` configuration for password-protected sudo
-    - Can be disabled with `--disableSudo` or `SSH_MCP_DISABLE_SUDO=true`
-    - For persistent root access, configure `suPassword` instead to establish a root shell
-    - The tool is not registered when sudo support is disabled
+    - Requires `sudoPasswordEnv` on the target for password-protected sudo
+    - Set `disableSudo` on a target to exclude it
+    - For persistent root access, configure `suPasswordEnv` instead to establish a root shell
+    - The tool is not registered when every target disables sudo
 
 - `upload`: Copy a file from the MCP server host to the remote host over SFTP
   - **Parameters:**
+    - `target` (required with several targets): Configured target name
     - `localPath` (required): Source file on the MCP server host; relative paths use the server's working directory
     - `remotePath` (required): Destination file; `~/...` and relative paths use the SSH account home, and Windows accepts `C:/...` paths
     - `sudo` (optional): Linux only; write the destination as root through the `sudo-exec` elevation
@@ -65,12 +71,13 @@ This fork is distributed as `@craft/ssh-mcp` through Gitea Registry. It is based
 
 - `download`: Copy a remote file to the MCP server host over SFTP
   - **Parameters:**
+    - `target` (required with several targets): Configured target name
     - `localPath` (required): Destination file on the MCP server host, resolved like `upload`
     - `remotePath` (required): Source file, resolved like `upload`
     - `sudo` (optional): Linux only; read the source as root through the `sudo-exec` elevation
     - `waitMs` (optional): How long to wait for completion; defaults to `timeout`, with `0` waiting indefinitely
 
-Both transfer tools copy one regular file and do not create parent directories. The destination is created or overwritten in place. Completion returns `Uploaded <bytes> bytes to <path>` or `Downloaded <bytes> bytes to <path>`. The `sudo` parameter is not offered when sudo support is disabled.
+Both transfer tools copy one regular file and do not create parent directories. The destination is created or overwritten in place. Completion returns `Uploaded <bytes> bytes to <path>` or `Downloaded <bytes> bytes to <path>`. The `sudo` parameter is not offered when every target disables sudo, and a `sudo` copy on a target with `disableSudo` is rejected.
 
 - `wait`: Continue any tool's task without running the command or transfer again
   - `taskId` (required): The handle returned by a running task
@@ -80,7 +87,7 @@ If a waiting window ends before completion, the result is successful and starts 
 
 A running transfer reports `Running; transferred <bytes> of <size> bytes; next: wait({"taskId":"…"})`, omitting `of <size>` when the source size is unknown. Its `structuredContent` adds `transferred` and, when known, `size`. Call `wait` until the transfer finishes; do not repeat `upload` or `download`.
 
-Command length and default wait settings are documented in [Client Setup](#client-setup). Set `--maxChars=none`, `--maxChars=0`, or `SSH_MCP_MAX_CHARS=none` to remove the default 1000-character command limit. Host shell limits still apply. See [Recovery and Remote State](#recovery-and-remote-state) for task retention, cancellation and cleanup.
+Command length and default wait settings are documented in [Client Setup](#client-setup). Set `maxChars` to `0` to remove the default 1000-character command limit. Host shell limits still apply. See [Recovery and Remote State](#recovery-and-remote-state) for task retention, cancellation and cleanup.
 
 ## Installation
 
@@ -104,10 +111,10 @@ Package access follows the owning Gitea user or organization (`Craft`), not the 
 ### Run the package
 
 ```bash
-bunx --bun --package @craft/ssh-mcp@latest ssh-mcp --host=example.com --user=automation --key=/path/to/private/key
+bunx --bun --package @craft/ssh-mcp@latest ssh-mcp --config=/path/to/targets.json
 ```
 
-The package name is `@craft/ssh-mcp`; its executable remains `ssh-mcp`, backed by `build/index.js`. Add the current [startup flags](#client-setup) after `ssh-mcp`.
+The package name is `@craft/ssh-mcp`; its executable remains `ssh-mcp`, backed by `build/index.js`. `--config` is its only argument; the [target file](#client-setup) holds the rest of the configuration.
 
 `@latest` checks the registry when the server starts. Restart the MCP server to pick up an upgrade; a running server does not update itself. Replace `@latest` with a published fixed version for reproducible use or rollback.
 
@@ -115,60 +122,71 @@ The package name is `@craft/ssh-mcp`; its executable remains `ssh-mcp`, backed b
 
 You can configure your IDE or LLM like Cursor, Windsurf, Claude Desktop to use this MCP Server.
 
-Startup configuration can be provided through command-line arguments or environment variables.
+### Target file
 
-| Setting | CLI argument | Environment variable | Default |
-| --- | --- | --- | --- |
-| Host | `--host` | `SSH_MCP_HOST` | Required |
-| User | `--user` | `SSH_MCP_USER` | Required |
-| Port | `--port` | `SSH_MCP_PORT` | `22` |
-| Password | `--password` | `SSH_MCP_PASSWORD` | None |
-| Private key path | `--key` | `SSH_MCP_KEY` | None |
-| Private key passphrase | `--passphrase` | `SSH_MCP_PASSPHRASE` | None |
-| su password | `--suPassword` | `SSH_MCP_SU_PASSWORD` | None |
-| sudo password | `--sudoPassword` | `SSH_MCP_SUDO_PASSWORD` | None |
-| Default wait window | `--timeout` | `SSH_MCP_TIMEOUT` | `10000` |
-| Maximum command length | `--maxChars` | `SSH_MCP_MAX_CHARS` | `1000` |
-| Disable `sudo-exec` and sudo transfers | `--disableSudo` | `SSH_MCP_DISABLE_SUDO` | `false` |
-| Remote task root | `--stateDir` | `SSH_MCP_STATE_DIR` | `~/.local/ssh-mcp/tasks` |
-| Orphan retention | `--cleanupAge` | `SSH_MCP_CLEANUP_AGE` | `86400000` |
-| Uncollected task retention | `--resultAge` | `SSH_MCP_RESULT_AGE` | `86400000` |
-
-Configuration is read once when the server starts. Explicit CLI settings take precedence over the corresponding environment variables. Password and private key form one authentication group: specifying either one on the CLI prevents inherited environment authentication from being mixed into that selection, while `SSH_MCP_PASSPHRASE` remains available for `--key` unless overridden with `--passphrase`. Empty environment values are ignored. `SSH_MCP_DISABLE_SUDO` accepts `1`, `true`, `0`, or `false`.
-
-Prefer environment injection for passwords and key passphrases. Secret arguments can be exposed through process listings and shell history. Environment variables reduce that exposure, but they are not a secret store and remain plaintext if written directly into an MCP client configuration file.
-
-Complete [registry access](#registry-access) first. These examples use standard MCP client configuration and inherit `GITEA_PACKAGE_TOKEN` from the MCP client's environment when registry authentication is needed.
-
-The following configuration inherits `SSH_MCP_HOST`, `SSH_MCP_USER`, and the selected authentication variables from the environment of the MCP client process:
+The server reads one JSON target file named by `--config=<path>`. A relative `--config` path resolves against the server's working directory, which the MCP client chooses, so client configurations should use an absolute path. The file is read once at startup; unknown settings or invalid values stop the server with a configuration error naming each setting.
 
 ```json
 {
-  "mcpServers": {
-    "ssh-mcp": {
-      "command": "bunx",
-      "args": ["--bun", "--package", "@craft/ssh-mcp@latest", "ssh-mcp"]
+  "timeout": 10000,
+  "targets": {
+    "web": {
+      "host": "web.example.com",
+      "user": "automation",
+      "key": "keys/web_ed25519",
+      "passphraseEnv": "SSH_WEB_PASSPHRASE",
+      "disableSudo": true
+    },
+    "db": {
+      "host": "db.example.com",
+      "port": 2222,
+      "user": "admin",
+      "passwordEnv": "SSH_DB_PASSWORD",
+      "sudoPasswordEnv": "SSH_DB_PASSWORD"
     }
   }
 }
 ```
 
-Key-based configuration can also remain explicit without placing a password in process arguments:
+Top-level settings apply to every target:
+
+| Setting | Meaning | Default |
+| --- | --- | --- |
+| `targets` | Target names mapped to their settings; at least one | Required |
+| `timeout` | Default wait window in milliseconds; `0` waits indefinitely | `10000` |
+| `maxChars` | Maximum command length; `0` removes the limit | `1000` |
+| `cleanupAge` | Orphan retention in milliseconds; `0` disables orphan collection | `86400000` |
+| `resultAge` | Uncollected task retention in milliseconds; must be positive | `86400000` |
+
+Each target accepts:
+
+| Setting | Meaning | Default |
+| --- | --- | --- |
+| `host` | SSH host | Required |
+| `user` | SSH account | Required |
+| `port` | SSH port | `22` |
+| `key` | Private key path; a relative path resolves against the target file's directory | None |
+| `passwordEnv` | Variable holding the SSH password; cannot be combined with `key` | None |
+| `passphraseEnv` | Variable holding the private key passphrase; requires `key` | None |
+| `sudoPasswordEnv` | Variable holding the sudo password | None |
+| `suPasswordEnv` | Variable holding the root password for a persistent `su` shell | None |
+| `disableSudo` | Exclude the target from `sudo-exec` and sudo transfers | `false` |
+| `stateDir` | Remote task root, absolute or `~/...` | `~/.local/ssh-mcp/tasks` |
+
+Target names become the allowed values of the tools' `target` argument. Each target connects on first use and keeps its own SSH connection and remote task instance.
+
+Secret values never appear in the target file. Each `*Env` setting names an environment variable of the MCP server process, read when that target first connects. A missing or empty variable fails calls to that target with an error naming the variable, while other targets keep working. Several settings can name the same variable, as `db` does for its SSH and sudo password. Environment variables keep secrets out of shared files and process listings, but they are not a secret store and remain plaintext if written directly into an MCP client configuration file.
+
+### MCP clients
+
+Complete [registry access](#registry-access) first. This standard MCP client configuration inherits `GITEA_PACKAGE_TOKEN`, when registry authentication is needed, and the variables named in the target file from the MCP client's environment:
 
 ```json
 {
   "mcpServers": {
     "ssh-mcp": {
       "command": "bunx",
-      "args": [
-        "--bun",
-        "--package",
-        "@craft/ssh-mcp@latest",
-        "ssh-mcp",
-        "--host=example.com",
-        "--user=automation",
-        "--key=/path/to/private/key"
-      ]
+      "args": ["--bun", "--package", "@craft/ssh-mcp@latest", "ssh-mcp", "--config=/path/to/targets.json"]
     }
   }
 }
@@ -188,10 +206,7 @@ Configure [registry access](#registry-access), then insert this entry in ohmo's 
       "--package",
       "@craft/ssh-mcp@latest",
       "ssh-mcp",
-      "--host=example.com",
-      "--port=2222",
-      "--user=automation",
-      "--maxChars=0"
+      "--config=/path/to/targets.json"
     ],
     "credentials": [
       {
@@ -201,15 +216,15 @@ Configure [registry access](#registry-access), then insert this entry in ohmo's 
         "prefix": ""
       },
       {
-        "auth_source": "ssh_example_password",
+        "auth_source": "ssh_web_passphrase",
         "target": "env",
-        "key": "SSH_MCP_PASSWORD",
+        "key": "SSH_WEB_PASSPHRASE",
         "prefix": ""
       },
       {
-        "auth_source": "ssh_example_password",
+        "auth_source": "ssh_db_password",
         "target": "env",
-        "key": "SSH_MCP_SUDO_PASSWORD",
+        "key": "SSH_DB_PASSWORD",
         "prefix": ""
       }
     ]
@@ -217,42 +232,29 @@ Configure [registry access](#registry-access), then insert this entry in ohmo's 
 }
 ```
 
-`credentials` is an ohmo-specific feature, not a generic MCP configuration field. It injects stored credentials into the launched process's environment. The source names above are synthetic: reuse your existing SSH authentication sources instead of creating duplicates. This example uses the same password source for SSH and sudo; select a separate source when sudo uses a different password. Include the Gitea credential according to [registry access](#registry-access).
+`credentials` is an ohmo-specific feature, not a generic MCP configuration field. It injects stored credentials into the launched process's environment under the variable names referenced by the [target file](#target-file) above. The source names are synthetic: reuse your existing SSH authentication sources instead of creating duplicates. Include the Gitea credential according to [registry access](#registry-access).
 
 If the required sources do not already exist, create them interactively:
 
 ```sh
 ohmo auth login --source gitea_packages_read
-ohmo auth login --source ssh_example_password
+ohmo auth login --source ssh_web_passphrase
+ohmo auth login --source ssh_db_password
 ```
 
-The Gitea source holds the read token described above; the SSH source holds the SSH/sudo password. For encrypted private keys, pass `--key=/path/to/private/key` in `args` and bind `SSH_MCP_PASSPHRASE` in `credentials` instead of `SSH_MCP_PASSWORD`. Neither secret belongs in the JSON. `--port=2222` and `--maxChars=0` are optional: omit them to use port 22 and the default command-length limit. No local clone, build path, or `cwd` is needed.
+The Gitea source holds the read token described above. The SSH sources hold the `web` key passphrase and the `db` password, which that target uses for both SSH and sudo. No local clone, build path, or `cwd` is needed.
 
 ### Claude Code
 
 You can add this MCP server to Claude Code using the `claude mcp add` command. This is the recommended method for Claude Code.
 
-**Environment-based Installation:**
-
-Launch Claude Code with the required `SSH_MCP_*` variables in its environment, then register the server without credential arguments:
+Launch Claude Code with the variables named in the [target file](#target-file) in its environment, then register the server with that file:
 
 ```bash
-claude mcp add --transport stdio ssh-mcp -- bunx --bun --package @craft/ssh-mcp@latest ssh-mcp
+claude mcp add --transport stdio ssh-mcp -- bunx --bun --package @craft/ssh-mcp@latest ssh-mcp --config=/path/to/targets.json
 ```
 
-**With SSH Key Authentication:**
-
-```bash
-claude mcp add --transport stdio ssh-mcp -- bunx --bun --package @craft/ssh-mcp@latest ssh-mcp --host=example.com --user=root --key=/path/to/private/key
-```
-
-**With Custom Timeout and No Character Limit:**
-
-```bash
-claude mcp add --transport stdio ssh-mcp -- bunx --bun --package @craft/ssh-mcp@latest ssh-mcp --host=example.com --user=root --key=/path/to/private/key --timeout=120000 --maxChars=none
-```
-
-For password, key passphrase, sudo, or su authentication, prefer `SSH_MCP_PASSWORD`, `SSH_MCP_PASSPHRASE`, `SSH_MCP_SUDO_PASSWORD`, and `SSH_MCP_SU_PASSWORD` instead of command-line values.
+Wait windows, command length and other settings belong in the target file.
 
 **Installation Scopes:**
 
@@ -260,17 +262,17 @@ You can specify the scope when adding the server:
 
 - **Local scope** (default): For personal use in the current project
   ```bash
-  claude mcp add --transport stdio ssh-mcp --scope local -- bunx --bun --package @craft/ssh-mcp@latest ssh-mcp
+  claude mcp add --transport stdio ssh-mcp --scope local -- bunx --bun --package @craft/ssh-mcp@latest ssh-mcp --config=/path/to/targets.json
   ```
 
 - **Project scope**: Share the server definition with your team. Do not place credentials in the shared `.mcp.json` file.
   ```bash
-  claude mcp add --transport stdio ssh-mcp --scope project -- bunx --bun --package @craft/ssh-mcp@latest ssh-mcp
+  claude mcp add --transport stdio ssh-mcp --scope project -- bunx --bun --package @craft/ssh-mcp@latest ssh-mcp --config=/path/to/targets.json
   ```
 
 - **User scope**: Available across all your projects
   ```bash
-  claude mcp add --transport stdio ssh-mcp --scope user -- bunx --bun --package @craft/ssh-mcp@latest ssh-mcp
+  claude mcp add --transport stdio ssh-mcp --scope user -- bunx --bun --package @craft/ssh-mcp@latest ssh-mcp --config=/path/to/targets.json
   ```
 
 
@@ -307,7 +309,7 @@ With `sudo`, the SSH account stages content in a private `0600` file in the inst
 
 ### Host footprint and cleanup
 
-The task root is under the SSH account's home on both Linux and Windows. `stateDir` replaces that root and accepts an absolute path or `~/...`. Instances use separate UUID directories, with task directories beneath them; a new SSH connection does not invalidate another instance.
+The task root is under the SSH account's home on both Linux and Windows. A target's `stateDir` replaces that root and accepts an absolute path or `~/...`. Instances use separate UUID directories, with task directories beneath them; a new SSH connection does not invalidate another instance.
 
 After complete result collection, the handle is released and the command and stdout/stderr files are deleted, including results with nonzero exit status. Collected or expired, unstarted task IDs remain in the instance's lightweight receipt ledger, preventing delayed submissions from recreating retired tasks. Normal MCP shutdown removes an idle instance. An unavailable SSH connection defers cleanup without changing the collected command result.
 
@@ -315,7 +317,7 @@ Heartbeats protect live instances. Initialization and completed-task cleanup opp
 
 ### Remote prerequisites
 
-- Linux requires `/proc` and native shell tools including `flock`, `setsid`, `nohup`, `base64`, `tail`, `head` and `stat`. Persistent `suPassword` sessions additionally require util-linux `script`; they preserve an interactive PTY, current directory and exported shell variables across calls.
+- Linux requires `/proc` and native shell tools including `flock`, `setsid`, `nohup`, `base64`, `tail`, `head` and `stat`. Persistent su sessions configured with `suPasswordEnv` additionally require util-linux `script`; they preserve an interactive PTY, current directory and exported shell variables across calls.
 - On systemd hosts, the launcher uses a transient system scope when already authorized, or an already-lingering user scope. It preserves cwd, environment and stdin and never enables lingering or modifies logind settings. Without an available independent manager, native detached processes remain subject to the host's logout cleanup policy. If that policy terminates a worker, the completion record is uncertain and the command is not replayed.
 - File transfers require the SSH server's SFTP subsystem. Transfers with `sudo` are Linux only and run `sh`, `cat` and `rm` through the configured sudo or su elevation.
 - Windows requires Windows PowerShell 5.1 or newer, local CIM `Win32_Process.Create` access and native cross-session mutex support for the SSH account. An independent CIM monitor runs the configured OpenSSH default shell and retains output outside the SSH channel. No scheduled task, service, extra port or global shell setting is installed. Control data travels through stdin, avoiding cmd's 8191-character control-command limit; the business shell and process environment retain their own native limits.
@@ -330,10 +332,10 @@ cd ssh-mcp
 bun install --frozen-lockfile
 ```
 
-Use the same [registry configuration](#registry-access) for source work. Run the existing source entrypoint with the normal CLI flags:
+Use the same [registry configuration](#registry-access) for source work. Run the existing source entrypoint with a [target file](#target-file):
 
 ```sh
-bun run start -- --host=example.com --user=automation --key=/path/to/private/key
+bun run start -- --config=/path/to/targets.json
 ```
 
 See [Testing](#testing) for the validation scripts and [AGENTS.md](./AGENTS.md) for project development conventions.
@@ -374,7 +376,7 @@ Both CI platform jobs run `test:native`; the Linux job owns its disposable SSH s
 You can use the [MCP Inspector](https://modelcontextprotocol.io/docs/tools/inspector) for visual debugging of this MCP Server:
 
 ```sh
-bun run inspect
+bun run inspect -- --config=/path/to/targets.json
 ```
 
 ## Publishing

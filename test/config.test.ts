@@ -7,224 +7,107 @@ import { nativeTests } from './setup';
 import {
   createSshConfig,
   createSudoExecution,
-  resolveRuntimeConfig,
-  validateConfig,
+  parseConfig,
+  readConfig,
 } from '../src/index';
 
-const configEnvironmentNames = [
-  'SSH_MCP_HOST',
-  'SSH_MCP_PORT',
-  'SSH_MCP_USER',
-  'SSH_MCP_PASSWORD',
-  'SSH_MCP_KEY',
-  'SSH_MCP_PASSPHRASE',
-  'SSH_MCP_SU_PASSWORD',
-  'SSH_MCP_SUDO_PASSWORD',
-  'SSH_MCP_TIMEOUT',
-  'SSH_MCP_MAX_CHARS',
-  'SSH_MCP_DISABLE_SUDO',
-  'SSH_MCP_STATE_DIR',
-  'SSH_MCP_CLEANUP_AGE',
-  'SSH_MCP_RESULT_AGE',
-] as const;
+const target = { host: 'example.com', user: 'test' };
 
-function createChildEnvironment(overrides: NodeJS.ProcessEnv): NodeJS.ProcessEnv {
-  const environment = { ...process.env };
-  for (const name of configEnvironmentNames) {
-    delete environment[name];
+async function withDirectory(run: (directory: string) => Promise<void>): Promise<void> {
+  const directory = await mkdtemp(join(tmpdir(), 'ssh-mcp-config-'));
+  try {
+    await run(directory);
+  } finally {
+    await rm(directory, { recursive: true, force: true });
   }
-  return { ...environment, SSH_MCP_TEST: '1', ...overrides };
 }
 
 describe('runtime configuration', () => {
-  it('defaults to a short wait window and one day of result retention while permitting unlimited waiting', () => {
-    expect(resolveRuntimeConfig({}, {})).toMatchObject({ timeout: 10000, resultAge: 86400000 });
-    const config = resolveRuntimeConfig({ host: 'host', user: 'user', timeout: '0' }, {});
-    expect(config.timeout).toBe(0);
-    expect(() => validateConfig(config)).not.toThrow();
-  });
-
-  it('loads startup configuration from environment variables', () => {
-    const config = resolveRuntimeConfig({}, {
-      SSH_MCP_HOST: 'environment-host',
-      SSH_MCP_PORT: '2222',
-      SSH_MCP_USER: 'environment-user',
-      SSH_MCP_PASSWORD: 'environment-password',
-      SSH_MCP_SU_PASSWORD: 'environment-su-password',
-      SSH_MCP_SUDO_PASSWORD: 'environment-sudo-password',
-      SSH_MCP_TIMEOUT: '30000',
-      SSH_MCP_MAX_CHARS: 'none',
-      SSH_MCP_DISABLE_SUDO: 'true',
-      SSH_MCP_RESULT_AGE: '7200000',
-    });
-
-    expect(config).toEqual({
-      host: 'environment-host',
-      port: 2222,
-      user: 'environment-user',
-      password: 'environment-password',
-      key: undefined,
-      passphrase: undefined,
-      suPassword: 'environment-su-password',
-      sudoPassword: 'environment-sudo-password',
-      timeout: 30000,
-      maxChars: Infinity,
-      disableSudo: true,
-      stateDir: undefined,
+  it('applies server and target defaults', () => {
+    expect(parseConfig({ targets: { web: target } }, process.cwd())).toEqual({
+      timeout: 10000,
+      maxChars: 1000,
       cleanupAge: 86400000,
-      resultAge: 7200000,
+      resultAge: 86400000,
+      targets: { web: { host: 'example.com', port: 22, user: 'test', disableSudo: false } },
     });
   });
 
-  it('uses explicit CLI authentication without mixing in environment authentication', () => {
-    const config = resolveRuntimeConfig(
-      { host: 'cli-host', user: 'cli-user', key: '/cli/key' },
-      {
-        SSH_MCP_HOST: 'environment-host',
-        SSH_MCP_USER: 'environment-user',
-        SSH_MCP_PASSWORD: 'environment-password',
-        SSH_MCP_PASSPHRASE: 'environment-passphrase',
-      },
-    );
-
-    expect(config.host).toBe('cli-host');
-    expect(config.user).toBe('cli-user');
-    expect(config.key).toBe('/cli/key');
-    expect(config.password).toBeUndefined();
-    expect(config.passphrase).toBe('environment-passphrase');
+  it('permits unlimited waits, unlimited command length and disabled old-instance cleanup', () => {
+    expect(parseConfig({ timeout: 0, maxChars: 0, cleanupAge: 0, targets: { web: target } }, process.cwd()))
+      .toMatchObject({ timeout: 0, maxChars: Infinity, cleanupAge: 0 });
   });
 
-  it('resolves key passphrase overrides and suppresses inherited passphrase outside key auth', () => {
-    expect(resolveRuntimeConfig(
-      { key: '/cli/key', passphrase: 'cli-passphrase' },
-      { SSH_MCP_PASSPHRASE: 'environment-passphrase' },
-    )).toMatchObject({ key: '/cli/key', passphrase: 'cli-passphrase' });
-
-    expect(resolveRuntimeConfig(
-      { key: '/cli/key', passphrase: '' },
-      { SSH_MCP_PASSPHRASE: 'environment-passphrase' },
-    )).toMatchObject({ key: '/cli/key', passphrase: undefined });
-
-    expect(resolveRuntimeConfig(
-      { password: 'cli-password' },
-      { SSH_MCP_KEY: '/environment/key', SSH_MCP_PASSPHRASE: 'environment-passphrase' },
-    )).toMatchObject({ password: 'cli-password', key: undefined, passphrase: undefined });
-
-    expect(resolveRuntimeConfig(
-      { key: '' },
-      { SSH_MCP_KEY: '/environment/key', SSH_MCP_PASSPHRASE: 'environment-passphrase' },
-    )).toMatchObject({ key: undefined, passphrase: undefined });
-
-    expect(resolveRuntimeConfig(
-      {},
-      { SSH_MCP_KEY: '/environment/key', SSH_MCP_PASSPHRASE: 'environment-passphrase' },
-    )).toMatchObject({ key: '/environment/key', passphrase: 'environment-passphrase' });
+  it('rejects missing targets, invalid values, inline secrets and conflicting authentication', () => {
+    const targets = { web: target };
+    for (const input of [
+      {}, { targets: {} }, { targets: { '': target } }, { targets: { web: { host: 'example.com' } } },
+      { targets: { web: { ...target, port: 0 } } }, { targets: { web: { ...target, port: 22.5 } } },
+      { targets: { web: { ...target, port: '22' } } }, { targets: { web: { ...target, password: 'secret' } } },
+      { targets: { web: { ...target, key: 'id_ed25519', passwordEnv: 'PASSWORD' } } },
+      { targets: { web: { ...target, passphraseEnv: 'PASSPHRASE' } } },
+      { timeout: -1, targets }, { timeout: 2147483648, targets }, { maxChars: -1, targets },
+      { cleanupAge: -1, targets }, { resultAge: 0, targets }, { resultAge: 1.5, targets }, { host: 'example.com', targets },
+    ]) {
+      expect(() => parseConfig(input, process.cwd())).toThrow();
+    }
   });
 
-  it('allows an explicit empty CLI credential to suppress inherited authentication', () => {
-    const config = resolveRuntimeConfig(
-      { password: '' },
-      {
-        SSH_MCP_PASSWORD: 'environment-password',
-        SSH_MCP_KEY: '/environment/key',
-        SSH_MCP_PASSPHRASE: 'environment-passphrase',
-      },
-    );
+  it('reads the --config target file and resolves key paths against its directory', async () => {
+    await withDirectory(async directory => {
+      const path = join(directory, 'targets.json');
+      await writeFile(path, '\uFEFF' + JSON.stringify({ targets: { web: { ...target, key: 'keys/id_ed25519' } } }));
+      const config = await readConfig([`--config=${path}`]);
+      expect(config.targets.web.key).toBe(join(directory, 'keys', 'id_ed25519'));
 
-    expect(config.password).toBeUndefined();
-    expect(config.key).toBeUndefined();
-    expect(config.passphrase).toBeUndefined();
+      for (const args of [[], ['--config='], [`--config=${path}`, `--config=${path}`], [`--config=${path}`, '--host=example.com'], [`--config=${join(directory, 'missing.json')}`]]) {
+        await expect(readConfig(args)).rejects.toThrow();
+      }
+    });
   });
 
-  it('loads private key material and passphrase only when key authentication is selected', async () => {
-    const directory = await mkdtemp(join(tmpdir(), 'ssh-mcp-config-'));
-    const keyPath = join(directory, 'id_ed25519');
-    try {
+  it('loads referenced secrets and key material only when a target connects', async () => {
+    await withDirectory(async directory => {
+      const keyPath = join(directory, 'id_ed25519');
       await writeFile(keyPath, 'synthetic-private-key');
+      const environment = {
+        PASSPHRASE: 'synthetic-passphrase', PASSWORD: 'synthetic-password',
+        SU_PASSWORD: 'synthetic-su-password', SUDO_PASSWORD: 'synthetic-sudo-password',
+      };
+      const { targets } = parseConfig({
+        targets: {
+          key: { ...target, key: keyPath, passphraseEnv: 'PASSPHRASE', suPasswordEnv: 'SU_PASSWORD', sudoPasswordEnv: 'SUDO_PASSWORD' },
+          password: { ...target, port: 2222, passwordEnv: 'PASSWORD' },
+          missing: { ...target, passwordEnv: 'MISSING_PASSWORD' },
+        },
+      }, directory);
 
-      const keyConfig = await createSshConfig(resolveRuntimeConfig(
-        { host: 'example.com', user: 'test', key: keyPath },
-        { SSH_MCP_PASSPHRASE: 'synthetic-passphrase' },
-      ));
-      expect(keyConfig).toMatchObject({
+      expect(await createSshConfig(targets.key, environment)).toEqual({
         host: 'example.com',
         port: 22,
         username: 'test',
         privateKey: 'synthetic-private-key',
         passphrase: 'synthetic-passphrase',
+        suPassword: 'synthetic-su-password',
+        sudoPassword: 'synthetic-sudo-password',
       });
-      expect(keyConfig.password).toBeUndefined();
-
-      const passwordConfig = await createSshConfig(resolveRuntimeConfig(
-        { host: 'example.com', user: 'test', password: 'synthetic-password', key: keyPath },
-        { SSH_MCP_PASSPHRASE: 'synthetic-passphrase' },
-      ));
-      expect(passwordConfig).toMatchObject({
+      expect(await createSshConfig(targets.password, environment)).toEqual({
         host: 'example.com',
-        port: 22,
+        port: 2222,
         username: 'test',
         password: 'synthetic-password',
+        suPassword: undefined,
+        sudoPassword: undefined,
       });
-      expect(passwordConfig.privateKey).toBeUndefined();
-      expect(passwordConfig.passphrase).toBeUndefined();
-    } finally {
-      await rm(directory, { recursive: true, force: true });
-    }
-  });
-
-  it('treats empty environment values as missing and validates boolean values strictly', () => {
-    const config = resolveRuntimeConfig({}, {
-      SSH_MCP_HOST: '',
-      SSH_MCP_USER: '',
-      SSH_MCP_DISABLE_SUDO: '0',
+      await expect(createSshConfig(targets.missing, environment)).rejects.toThrow();
     });
-
-    expect(config.host).toBeUndefined();
-    expect(config.user).toBeUndefined();
-    expect(config.disableSudo).toBe(false);
-    expect(resolveRuntimeConfig(
-      { disableSudo: null },
-      { SSH_MCP_DISABLE_SUDO: 'false' },
-    ).disableSudo).toBe(true);
-    expect(() => resolveRuntimeConfig({}, { SSH_MCP_DISABLE_SUDO: 'yes' })).toThrow();
   });
 
-  it('rejects invalid required and numeric configuration', () => {
-    expect(() => validateConfig(resolveRuntimeConfig({}, {}))).toThrow();
-    for (const argumentsConfig of [
-      { port: '22invalid' }, { port: '22.5' }, { port: '0' },
-      { timeout: '-1' }, { timeout: 'invalid' },
-      { cleanupAge: '-1' }, { cleanupAge: 'invalid' },
-      { resultAge: '0' }, { resultAge: '-1' }, { resultAge: 'invalid' },
-      { resultAge: '1.5' }, { resultAge: 'Infinity' },
-    ]) {
-      expect(() => validateConfig(resolveRuntimeConfig({ host: 'host', user: 'user', ...argumentsConfig }, {}))).toThrow();
-    }
-    expect(resolveRuntimeConfig(
-      { host: 'host', user: 'user', timeout: '1e3', maxChars: '10invalid' },
-      {},
-    )).toMatchObject({ timeout: 1000, maxChars: 1000 });
-  });
-
-  it('uses CLI retention settings over the environment and permits disabling old-instance cleanup', () => {
-    expect(resolveRuntimeConfig({}, {
-      SSH_MCP_STATE_DIR: '~/custom/tasks', SSH_MCP_CLEANUP_AGE: '3600000', SSH_MCP_RESULT_AGE: '7200000',
-    })).toMatchObject({ stateDir: '~/custom/tasks', cleanupAge: 3600000, resultAge: 7200000 });
-    const config = resolveRuntimeConfig({ stateDir: '~/other/tasks', cleanupAge: '0', resultAge: '60000' }, {
-      SSH_MCP_STATE_DIR: '~/custom/tasks', SSH_MCP_CLEANUP_AGE: '3600000', SSH_MCP_RESULT_AGE: '7200000',
-    });
-    expect(config).toMatchObject({ stateDir: '~/other/tasks', cleanupAge: 0, resultAge: 60000 });
-    expect(() => validateConfig({ ...config, host: 'host', user: 'user' })).not.toThrow();
-  });
-
-  it.skipIf(!nativeTests)('wires environment configuration into the real stdio startup without opening SSH', async () => {
-    const client = await startMcpServer([], createChildEnvironment({
-      SSH_MCP_HOST: '127.0.0.1',
-      SSH_MCP_USER: 'test',
-      SSH_MCP_PASSWORD: 'synthetic-password',
-      SSH_MCP_MAX_CHARS: '5',
-      SSH_MCP_DISABLE_SUDO: 'true',
-    }));
+  it.skipIf(!nativeTests)('wires the target file into the real stdio startup without opening SSH', async () => {
+    const client = await startMcpServer({
+      maxChars: 5,
+      targets: { web: { host: '127.0.0.1', user: 'test', passwordEnv: 'SSH_MCP_TEST_PASSWORD', disableSudo: true } },
+    }, { ...process.env, SSH_MCP_TEST_PASSWORD: 'synthetic-password' });
     try {
       const { tools } = await client.listTools();
       expect(tools.map(tool => tool.name).sort()).toEqual(['download', 'exec', 'upload', 'wait']);

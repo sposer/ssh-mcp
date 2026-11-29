@@ -5,180 +5,88 @@ import { McpError, ErrorCode } from "@modelcontextprotocol/sdk/types.js";
 import { z } from 'zod';
 import { StdioServerTransport } from '@modelcontextprotocol/sdk/server/stdio.js';
 import { readFile } from 'fs/promises';
+import { dirname, resolve } from 'path';
 import { SSHConnectionManager, type SSHConfig } from './connection';
-import { RemoteSession, defaultCleanupAge, defaultResultAge, type ExecutionOutcome, type TaskOutcome, type TransferOutcome } from './remote';
+import {
+  RemoteSession, defaultCleanupAge, defaultResultAge, taskUnavailable,
+  type ExecutionOutcome, type RemoteOptions, type TaskOutcome, type TransferOutcome, type TransferRequest,
+} from './remote';
 
 export { SSHConnectionManager, type SSHConfig } from './connection';
 export { createSudoExecution, type SudoExecution } from './remote';
 
-type ConfigKey = 'host' | 'port' | 'user' | 'password' | 'key' | 'passphrase' | 'suPassword' | 'sudoPassword' | 'timeout' | 'maxChars' | 'disableSudo' | 'stateDir' | 'cleanupAge' | 'resultAge';
-type ArgumentConfig = Partial<Record<ConfigKey, string | null>>;
+const environmentName = z.string().min(1);
+
+const targetSchema = z.object({
+  host: z.string().min(1),
+  port: z.number().int().min(1).max(65535).default(22),
+  user: z.string().min(1),
+  key: z.string().min(1).optional(),
+  // decision: reference secrets by environment variable name; not accept inline values because target files are shared while MCP clients inject credentials into the server environment.
+  passwordEnv: environmentName.optional(),
+  passphraseEnv: environmentName.optional(),
+  suPasswordEnv: environmentName.optional(),
+  sudoPasswordEnv: environmentName.optional(),
+  disableSudo: z.boolean().default(false),
+  stateDir: z.string().min(1).optional(),
+}).strict()
+  .refine(target => target.key === undefined || target.passwordEnv === undefined, { message: 'Use either key or passwordEnv' })
+  .refine(target => target.passphraseEnv === undefined || target.key !== undefined, { message: 'passphraseEnv requires key', path: ['passphraseEnv'] });
+
+const configSchema = z.object({
+  timeout: z.number().int().min(0).max(2147483647).default(10000),
+  maxChars: z.number().int().min(0).default(1000),
+  cleanupAge: z.number().int().min(0).default(defaultCleanupAge),
+  resultAge: z.number().int().positive().safe().default(defaultResultAge),
+  targets: z.record(z.string().min(1), targetSchema)
+    .refine(targets => Object.keys(targets).length > 0, { message: 'Configure at least one target' }),
+}).strict();
+
+export type TargetConfig = z.output<typeof targetSchema>;
 
 export interface RuntimeConfig {
-  host?: string;
-  port: number;
-  user?: string;
-  password?: string;
-  key?: string;
-  passphrase?: string;
-  suPassword?: string;
-  sudoPassword?: string;
   timeout: number;
   maxChars: number;
-  disableSudo: boolean;
-  stateDir?: string;
   cleanupAge: number;
   resultAge: number;
+  targets: Record<string, TargetConfig>;
 }
 
-const environmentConfigNames = {
-  host: 'SSH_MCP_HOST',
-  port: 'SSH_MCP_PORT',
-  user: 'SSH_MCP_USER',
-  password: 'SSH_MCP_PASSWORD',
-  key: 'SSH_MCP_KEY',
-  passphrase: 'SSH_MCP_PASSPHRASE',
-  suPassword: 'SSH_MCP_SU_PASSWORD',
-  sudoPassword: 'SSH_MCP_SUDO_PASSWORD',
-  timeout: 'SSH_MCP_TIMEOUT',
-  maxChars: 'SSH_MCP_MAX_CHARS',
-  stateDir: 'SSH_MCP_STATE_DIR',
-  cleanupAge: 'SSH_MCP_CLEANUP_AGE',
-  resultAge: 'SSH_MCP_RESULT_AGE',
-} as const satisfies Record<Exclude<ConfigKey, 'disableSudo'>, string>;
+function configurationError(details: string[]): Error {
+  return new Error('Configuration error:\n' + details.join('\n'));
+}
 
-// Example usage: bun src/index.ts --host=1.2.3.4 --port=22 --user=root --key=path/to/key --timeout=5000 --disableSudo
-export function parseArgv(args: string[] = process.argv.slice(2)): ArgumentConfig {
-  const config: ArgumentConfig = {};
-  for (const argument of args) {
-    if (!argument.startsWith('--')) continue;
-
-    const equalIndex = argument.indexOf('=');
-    if (equalIndex === -1) {
-      config[argument.slice(2) as ConfigKey] = null;
-    } else {
-      config[argument.slice(2, equalIndex) as ConfigKey] = argument.slice(equalIndex + 1);
-    }
+export function parseConfig(input: unknown, directory: string): RuntimeConfig {
+  const parsed = configSchema.safeParse(input);
+  if (!parsed.success) {
+    throw configurationError(parsed.error.issues.map(issue => `${issue.path.join('.') || 'config'}: ${issue.message}`));
   }
-  return config;
-}
-
-function hasConfigKey(config: ArgumentConfig, key: ConfigKey): boolean {
-  return Object.prototype.hasOwnProperty.call(config, key);
-}
-
-function environmentValue(environment: NodeJS.ProcessEnv, key: keyof typeof environmentConfigNames): string | undefined {
-  const value = environment[environmentConfigNames[key]];
-  return typeof value === 'string' && value.length > 0 ? value : undefined;
-}
-
-function argumentOrEnvironmentValue(
-  argumentsConfig: ArgumentConfig,
-  environment: NodeJS.ProcessEnv,
-  key: keyof typeof environmentConfigNames,
-): string | null | undefined {
-  return hasConfigKey(argumentsConfig, key) ? argumentsConfig[key] : environmentValue(environment, key);
-}
-
-function nonEmptyString(value: string | null | undefined): string | undefined {
-  return typeof value === 'string' && value.length > 0 ? value : undefined;
-}
-
-function parseInteger(value: string | null | undefined, defaultValue: number): number {
-  if (!value) return defaultValue;
-  const parsed = Number(value);
-  return Number.isInteger(parsed) ? parsed : NaN;
-}
-
-function parseMaxChars(value: string | null | undefined): number {
-  if (typeof value !== 'string') return 1000;
-
-  if (value.toLowerCase() === 'none') return Infinity;
-  const parsed = Number(value);
-  if (!Number.isInteger(parsed)) return 1000;
-  return parsed <= 0 ? Infinity : parsed;
-}
-
-function resolveDisableSudo(argumentsConfig: ArgumentConfig, environment: NodeJS.ProcessEnv): boolean {
-  if (hasConfigKey(argumentsConfig, 'disableSudo')) return true;
-
-  const value = environment.SSH_MCP_DISABLE_SUDO;
-  if (value === undefined || value === '') return false;
-
-  switch (value.toLowerCase()) {
-    case '1':
-    case 'true':
-      return true;
-    case '0':
-    case 'false':
-      return false;
-    default:
-      throw new Error('Configuration error:\nInvalid SSH_MCP_DISABLE_SUDO; expected 1, true, 0, or false');
-  }
-}
-
-export function resolveRuntimeConfig(argumentsConfig: ArgumentConfig, environment: NodeJS.ProcessEnv): RuntimeConfig {
-  const authenticationFromArguments = hasConfigKey(argumentsConfig, 'password') || hasConfigKey(argumentsConfig, 'key');
-  const password = authenticationFromArguments
-    ? nonEmptyString(argumentsConfig.password)
-    : environmentValue(environment, 'password');
-  const key = authenticationFromArguments
-    ? nonEmptyString(argumentsConfig.key)
-    : environmentValue(environment, 'key');
-  // decision: allow SSH_MCP_PASSPHRASE from env when --key is supplied on CLI; not suppress it with authenticationFromArguments because clients commonly pass non-secret --key paths in args and inject the passphrase via env.
-  const passphrase = (!authenticationFromArguments || key !== undefined)
-    ? nonEmptyString(argumentOrEnvironmentValue(argumentsConfig, environment, 'passphrase'))
-    : nonEmptyString(argumentsConfig.passphrase);
-  const portValue = argumentOrEnvironmentValue(argumentsConfig, environment, 'port');
-  const timeoutValue = argumentOrEnvironmentValue(argumentsConfig, environment, 'timeout');
-
+  const { maxChars, targets, ...config } = parsed.data;
   return {
-    host: nonEmptyString(argumentOrEnvironmentValue(argumentsConfig, environment, 'host')),
-    port: parseInteger(portValue, 22),
-    user: nonEmptyString(argumentOrEnvironmentValue(argumentsConfig, environment, 'user')),
-    password,
-    key,
-    passphrase,
-    suPassword: nonEmptyString(argumentOrEnvironmentValue(argumentsConfig, environment, 'suPassword')),
-    sudoPassword: nonEmptyString(argumentOrEnvironmentValue(argumentsConfig, environment, 'sudoPassword')),
-    timeout: parseInteger(timeoutValue, 10000),
-    maxChars: parseMaxChars(argumentOrEnvironmentValue(argumentsConfig, environment, 'maxChars')),
-    disableSudo: resolveDisableSudo(argumentsConfig, environment),
-    stateDir: nonEmptyString(argumentOrEnvironmentValue(argumentsConfig, environment, 'stateDir')),
-    cleanupAge: parseInteger(argumentOrEnvironmentValue(argumentsConfig, environment, 'cleanupAge'), defaultCleanupAge),
-    resultAge: parseInteger(argumentOrEnvironmentValue(argumentsConfig, environment, 'resultAge'), defaultResultAge),
+    ...config,
+    maxChars: maxChars === 0 ? Infinity : maxChars,
+    // decision: resolve relative key paths against the config file; not the server working directory because the MCP client chooses that directory.
+    targets: Object.fromEntries(Object.entries(targets).map(([name, target]) => [
+      name, target.key === undefined ? target : { ...target, key: resolve(directory, target.key) },
+    ])),
   };
 }
 
-export function validateConfig(config: RuntimeConfig): void {
-  const errors: string[] = [];
-  if (!config.host) errors.push('Missing required --host or SSH_MCP_HOST');
-  if (!config.user) errors.push('Missing required --user or SSH_MCP_USER');
-  if (isNaN(config.port) || config.port < 1 || config.port > 65535) {
-    errors.push('Invalid --port or SSH_MCP_PORT');
-  }
-  if (!Number.isSafeInteger(config.timeout) || config.timeout < 0 || config.timeout > 2147483647) {
-    errors.push('Invalid --timeout or SSH_MCP_TIMEOUT');
-  }
-  if (isNaN(config.cleanupAge) || config.cleanupAge < 0) {
-    errors.push('Invalid --cleanupAge or SSH_MCP_CLEANUP_AGE');
-  }
-  if (!Number.isSafeInteger(config.resultAge) || config.resultAge <= 0) {
-    errors.push('Invalid --resultAge or SSH_MCP_RESULT_AGE');
-  }
-  if (errors.length > 0) {
-    throw new Error('Configuration error:\n' + errors.join('\n'));
-  }
-}
+// Example usage: bun src/index.ts --config=path/to/targets.json
+export async function readConfig(args: string[]): Promise<RuntimeConfig> {
+  const option = '--config=';
+  const unknown = args.find(argument => !argument.startsWith(option));
+  if (unknown !== undefined) throw configurationError([`Unknown argument ${unknown.split('=')[0]}; pass the target file with --config=<path>`]);
+  if (args.length !== 1 || args[0].length === option.length) throw configurationError(['Pass exactly one --config=<path>']);
 
-const isTestMode = process.env.SSH_MCP_TEST === '1';
-const isCliEnabled = process.env.SSH_MCP_DISABLE_MAIN !== '1';
-const runtimeConfig = (isCliEnabled || isTestMode)
-  ? resolveRuntimeConfig(parseArgv(), process.env)
-  : resolveRuntimeConfig({}, {});
-
-if (isCliEnabled) {
-  validateConfig(runtimeConfig);
+  const path = resolve(args[0].slice(option.length));
+  let input: unknown;
+  try {
+    input = JSON.parse((await readFile(path, 'utf8')).replace(/^\uFEFF/, ''));
+  } catch (error) {
+    throw configurationError([`Cannot read ${path}: ${error instanceof Error ? error.message : String(error)}`]);
+  }
+  return parseConfig(input, dirname(path));
 }
 
 // Command sanitization and validation
@@ -203,60 +111,96 @@ export function sanitizeCommand(command: string, maxChars: number): string {
   return trimmedCommand;
 }
 
-let connectionManager: SSHConnectionManager | null = null;
-let connectionManagerPromise: Promise<SSHConnectionManager> | null = null;
 const sessions = new WeakMap<SSHConnectionManager, RemoteSession>();
 const lifetime = new AbortController();
 
-export async function createSshConfig(config: RuntimeConfig): Promise<SSHConfig> {
-  if (!config.host || !config.user) {
-    throw new McpError(ErrorCode.InvalidParams, 'Missing required host or username');
-  }
-
-  const sshConfig: SSHConfig = {
-    host: config.host,
-    port: config.port,
-    username: config.user,
-    suPassword: config.suPassword,
-    sudoPassword: config.sudoPassword,
+// Secrets are read when the target first connects, so one misconfigured target does not block the others.
+export async function createSshConfig(target: TargetConfig, environment: NodeJS.ProcessEnv = process.env): Promise<SSHConfig> {
+  const secret = (name: string | undefined) => {
+    if (name === undefined) return undefined;
+    const value = environment[name];
+    if (!value) throw new McpError(ErrorCode.InvalidParams, `Environment variable ${name} is not set`);
+    return value;
   };
 
-  if (config.password) {
-    sshConfig.password = config.password;
-  } else if (config.key) {
-    sshConfig.privateKey = await readFile(config.key, 'utf8');
-    if (config.passphrase !== undefined) {
-      sshConfig.passphrase = config.passphrase;
-    }
+  const sshConfig: SSHConfig = {
+    host: target.host,
+    port: target.port,
+    username: target.user,
+    suPassword: secret(target.suPasswordEnv),
+    sudoPassword: secret(target.sudoPasswordEnv),
+  };
+
+  if (target.passwordEnv !== undefined) {
+    sshConfig.password = secret(target.passwordEnv);
+  } else if (target.key !== undefined) {
+    sshConfig.privateKey = await readFile(target.key, 'utf8');
+    sshConfig.passphrase = secret(target.passphraseEnv);
   }
 
   return sshConfig;
 }
 
-async function getConnectionManager(): Promise<SSHConnectionManager> {
-  if (connectionManager) return connectionManager;
-
-  if (!connectionManagerPromise) {
-    connectionManagerPromise = createSshConfig(runtimeConfig)
-      .then(config => {
-        connectionManager = new SSHConnectionManager(config);
-        return connectionManager;
-      })
-      .finally(() => {
-        connectionManagerPromise = null;
-      });
-  }
-
-  return connectionManagerPromise;
-}
-
-function getSession(manager: SSHConnectionManager): RemoteSession {
+function getSession(manager: SSHConnectionManager, options: RemoteOptions = {}): RemoteSession {
   let session = sessions.get(manager);
   if (!session || session.isClosed()) {
-    session = new RemoteSession(manager, { stateDir: runtimeConfig.stateDir, cleanupAge: runtimeConfig.cleanupAge, resultAge: runtimeConfig.resultAge });
+    session = new RemoteSession(manager, options);
     sessions.set(manager, session);
   }
   return session;
+}
+
+// Owns one lazily connected SSH manager and remote session per configured target.
+class TargetSessions {
+  private readonly managers = new Map<string, SSHConnectionManager>();
+  private readonly pending = new Map<string, Promise<SSHConnectionManager>>();
+
+  constructor(private readonly config: RuntimeConfig) {}
+
+  async session(name: string): Promise<RemoteSession> {
+    const manager = await this.manager(name);
+    return getSession(manager, {
+      stateDir: this.config.targets[name].stateDir,
+      cleanupAge: this.config.cleanupAge,
+      resultAge: this.config.resultAge,
+    });
+  }
+
+  owner(taskId: string): RemoteSession | undefined {
+    for (const manager of this.managers.values()) {
+      const session = sessions.get(manager);
+      if (session?.owns(taskId)) return session;
+    }
+    return undefined;
+  }
+
+  async dispose(): Promise<void> {
+    await Promise.all([...this.managers.values()].map(manager => sessions.get(manager)?.dispose()));
+    this.close();
+  }
+
+  close(): void {
+    for (const manager of this.managers.values()) manager.close();
+    this.managers.clear();
+  }
+
+  private manager(name: string): Promise<SSHConnectionManager> {
+    const manager = this.managers.get(name);
+    if (manager) return Promise.resolve(manager);
+
+    let pending = this.pending.get(name);
+    if (!pending) {
+      pending = createSshConfig(this.config.targets[name])
+        .then(config => {
+          const created = new SSHConnectionManager(config);
+          this.managers.set(name, created);
+          return created;
+        })
+        .finally(() => { this.pending.delete(name); });
+      this.pending.set(name, pending);
+    }
+    return pending;
+  }
 }
 
 function toolResult(result: ExecutionOutcome) {
@@ -289,10 +233,13 @@ function taskResult(result: TaskOutcome) {
   return 'direction' in result ? transferResult(result) : toolResult(result);
 }
 
-export function createServer(
-  config: RuntimeConfig,
-  execution: Pick<RemoteSession, 'execute' | 'wait' | 'transfer'>,
-): McpServer {
+export interface Execution {
+  execute(target: string, command: string, waitMs: number, options?: { sudo?: boolean; signal?: AbortSignal }): Promise<ExecutionOutcome>;
+  transfer(target: string, request: TransferRequest, waitMs: number, signal?: AbortSignal): Promise<TransferOutcome>;
+  wait(taskId: string, waitMs: number, signal?: AbortSignal): Promise<TaskOutcome>;
+}
+
+export function createServer(config: RuntimeConfig, execution: Execution): McpServer {
   // decision: register tools once against an execution boundary; not launch SSH for protocol-only tests because command execution has its own native coverage.
   const server = new McpServer({
     name: 'SSH MCP Server',
@@ -307,46 +254,59 @@ export function createServer(
   // revisit when supported clients negotiate Tasks consistently.
   const waitMs = z.number().int().min(0).max(2147483647).optional().describe("Wait in milliseconds; defaults to the server timeout. 0 waits until completion.");
 
+  const names = Object.keys(config.targets);
+  const sudoNames = names.filter(name => !config.targets[name].disableSudo);
+  // decision: list targets only as the tool argument enum; not a listing tool or server instructions because the schema is always visible at call time and validated.
+  // revisit when the target count makes the repeated enum a material share of tool context.
+  // decision: omit target when one target is configured; not require it because a single target leaves nothing to choose.
+  const targetField = (choices: string[]) => names.length > 1
+    ? { target: z.enum(choices as [string, ...string[]]).describe('SSH target to operate on') }
+    : {};
+  const selected = (target: string | undefined) => target ?? names[0];
+
   server.tool(
     "exec",
     "Execute a remote shell command. If still running, use wait with the returned taskId; do not resubmit the command.",
     {
+      ...targetField(names),
       command: z.string().describe("Shell command to execute on the remote SSH server"),
       description: z.string().optional().describe("Optional description of what this command will do"),
       waitMs,
     },
-    async ({ command, description, waitMs }, extra) => {
+    async ({ target, command, description, waitMs }, extra) => {
       const sanitizedCommand = sanitizeCommand(command, config.maxChars);
       const commandWithDescription = description
         ? `${sanitizedCommand} # ${description.replace(/#/g, '\\#')}`
         : sanitizedCommand;
-      return toolResult(await execution.execute(commandWithDescription, waitMs ?? config.timeout, { signal: extra.signal }));
+      return toolResult(await execution.execute(selected(target), commandWithDescription, waitMs ?? config.timeout, { signal: extra.signal }));
     }
   );
 
-  if (!config.disableSudo) {
+  if (sudoNames.length) {
     server.tool(
       "sudo-exec",
       "Execute a remote shell command using sudo, with the configured password or passwordless sudo. Continue a running task with wait; do not resubmit.",
       {
+        ...targetField(sudoNames),
         command: z.string().describe("Shell command to execute with sudo on the remote SSH server"),
         description: z.string().optional().describe("Optional description of what this command will do"),
         waitMs,
       },
-      async ({ command, description, waitMs }, extra) => {
+      async ({ target, command, description, waitMs }, extra) => {
         const sanitizedCommand = sanitizeCommand(command, config.maxChars);
         const commandWithDescription = description
           ? `${sanitizedCommand} # ${description.replace(/#/g, '\\#')}`
           : sanitizedCommand;
-        return toolResult(await execution.execute(commandWithDescription, waitMs ?? config.timeout, { sudo: true, signal: extra.signal }));
+        return toolResult(await execution.execute(selected(target), commandWithDescription, waitMs ?? config.timeout, { sudo: true, signal: extra.signal }));
       }
     );
   }
   // decision: copy files between local and remote paths over SFTP; not return or accept content because files must not pass through model context.
   const transferFields = {
+    ...targetField(names),
     localPath: z.string().min(1).describe('File path on the MCP server host; relative paths use the server working directory'),
     remotePath: z.string().min(1).describe('Remote file path; ~/ and relative paths use the SSH account home. Windows accepts C:/ style paths'),
-    ...(config.disableSudo ? {} : { sudo: z.boolean().optional().describe('Linux only: copy as root with the sudo-exec elevation, staging content in the task directory') }),
+    ...(sudoNames.length ? { sudo: z.boolean().optional().describe('Linux only: copy as root with the sudo-exec elevation, staging content in the task directory') } : {}),
     waitMs,
   };
   for (const direction of ['upload', 'download'] as const) {
@@ -356,8 +316,13 @@ export function createServer(
         ? 'Upload a local file to the remote host over SFTP, replacing the remote file in place. If still running, use wait with the returned taskId; do not resubmit.'
         : 'Download a remote file over SFTP, replacing the local file. If still running, use wait with the returned taskId; do not resubmit.',
       transferFields,
-      async ({ localPath, remotePath, sudo, waitMs }, extra) =>
-        transferResult(await execution.transfer({ direction, localPath, remotePath, sudo: sudo === true }, waitMs ?? config.timeout, extra.signal)),
+      async ({ target, localPath, remotePath, sudo, waitMs }, extra) => {
+        const name = selected(target);
+        if (sudo === true && config.targets[name].disableSudo) {
+          throw new McpError(ErrorCode.InvalidParams, `sudo is disabled for target ${name}`);
+        }
+        return transferResult(await execution.transfer(name, { direction, localPath, remotePath, sudo: sudo === true }, waitMs ?? config.timeout, extra.signal));
+      },
     );
   }
   server.tool(
@@ -389,18 +354,21 @@ export async function execSshCommand(sshConfig: SSHConfig, command: string, stdi
 }
 
 async function main() {
-  const server = createServer(runtimeConfig, {
-    async execute(command, waitMs, options = {}) {
-      const manager = await getConnectionManager();
-      return getSession(manager).execute(command, waitMs, { ...options, signal: AbortSignal.any([lifetime.signal, ...(options.signal ? [options.signal] : [])]) });
+  const config = await readConfig(process.argv.slice(2));
+  const targets = new TargetSessions(config);
+  const server = createServer(config, {
+    async execute(target, command, waitMs, options = {}) {
+      const session = await targets.session(target);
+      return session.execute(command, waitMs, { ...options, signal: AbortSignal.any([lifetime.signal, ...(options.signal ? [options.signal] : [])]) });
+    },
+    async transfer(target, request, waitMs, signal) {
+      const session = await targets.session(target);
+      return session.transfer(request, waitMs, AbortSignal.any([lifetime.signal, ...(signal ? [signal] : [])]));
     },
     async wait(taskId, waitMs, signal) {
-      const manager = await getConnectionManager();
-      return getSession(manager).wait(taskId, waitMs, signal);
-    },
-    async transfer(request, waitMs, signal) {
-      const manager = await getConnectionManager();
-      return getSession(manager).transfer(request, waitMs, AbortSignal.any([lifetime.signal, ...(signal ? [signal] : [])]));
+      const session = targets.owner(taskId);
+      if (!session) throw taskUnavailable();
+      return session.wait(taskId, waitMs, signal);
     },
   });
   const transport = new StdioServerTransport();
@@ -411,11 +379,7 @@ async function main() {
     if (closing) return;
     closing = true;
     lifetime.abort(new Error('SSH MCP Server is shutting down'));
-    if (connectionManager) {
-      await sessions.get(connectionManager)?.dispose();
-      connectionManager.close();
-      connectionManager = null;
-    }
+    await targets.dispose();
     await server.close();
     process.exit(0);
   };
@@ -423,13 +387,15 @@ async function main() {
   process.stdin.once('end', () => { void cleanup(); });
   process.on('SIGINT', () => { void cleanup(); });
   process.on('SIGTERM', () => { void cleanup(); });
-  process.on('exit', () => connectionManager?.close());
+  process.on('exit', () => targets.close());
 }
+
+const isTestMode = process.env.SSH_MCP_TEST === '1';
+const isCliEnabled = process.env.SSH_MCP_DISABLE_MAIN !== '1';
 
 if (isTestMode || isCliEnabled) {
   main().catch((error) => {
     console.error("Fatal error in main():", error);
-    connectionManager?.close();
     process.exit(1);
   });
 }

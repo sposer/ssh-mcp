@@ -7,12 +7,12 @@
       "command": [
         "bun",
         "src/index.ts",
-        "--host=127.0.0.1",
-        "--port=2222",
-        "--user=test",
-        "--password=secret",
-        "--timeout=60000"
+        "--config=test/opencode-targets.json"
       ],
+      // The disposable docker-compose.yml account password
+      "environment": {
+        "SSH_MCP_COMPOSE_PASSWORD": "secret",
+      },
       "enabled": true,
     },
   },

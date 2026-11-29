@@ -70,6 +70,10 @@ export interface RunningTransfer {
 export type TransferOutcome = TransferResult | RunningTransfer;
 export type TaskOutcome = ExecutionOutcome | TransferOutcome;
 
+export function taskUnavailable(): Error {
+  return new Error('Task is unavailable: already collected, expired, or from another MCP instance');
+}
+
 class TransferTask {
   readonly progress: TransferProgress = { transferred: 0 };
   done!: Promise<void>;
@@ -351,7 +355,7 @@ export class RemoteSession {
   private async waitTransfer(task: TransferTask, waitMs: number, signal?: AbortSignal): Promise<TransferOutcome> {
     if (!task.readers && task.expiresAt <= Date.now()) {
       this.transfers.delete(task.id);
-      throw new Error('Task is unavailable: already collected, expired, or from another MCP instance');
+      throw taskUnavailable();
     }
     const window = new AbortController();
     const timer = waitMs > 0 ? setTimeout(() => window.abort(), waitMs) : undefined;
@@ -396,6 +400,10 @@ export class RemoteSession {
     }
   }
 
+  owns(taskId: string): boolean {
+    return this.tasks.has(taskId) || this.transfers.has(taskId);
+  }
+
   async wait(taskId: string, waitMs: number, signal?: AbortSignal): Promise<TaskOutcome> {
     if (this.isClosed()) throw new Error('Remote task session is closed');
     const transfer = this.transfers.get(taskId);
@@ -407,7 +415,7 @@ export class RemoteSession {
     const task = this.tasks.get(taskId);
     if (!task || (!task.readers && task.expiresAt <= Date.now())) {
       if (task) { this.releaseTask(task); this.drainCleanups(); }
-      throw new Error('Task is unavailable: already collected, expired, or from another MCP instance');
+      throw taskUnavailable();
     }
     const window = new AbortController();
     const timer = waitMs > 0 ? setTimeout(() => window.abort(), waitMs) : undefined;

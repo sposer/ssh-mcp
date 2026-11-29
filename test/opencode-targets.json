@@ -1,0 +1,11 @@
+{
+  "timeout": 60000,
+  "targets": {
+    "compose": {
+      "host": "127.0.0.1",
+      "port": 2222,
+      "user": "test",
+      "passwordEnv": "SSH_MCP_COMPOSE_PASSWORD"
+    }
+  }
+}

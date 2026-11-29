@@ -3,7 +3,7 @@ import { mkdtemp, readFile, readdir, rm, writeFile } from 'fs/promises';
 import { tmpdir } from 'os';
 import { join } from 'path';
 import type { Client } from '@modelcontextprotocol/sdk/client/index.js';
-import { resolveRuntimeConfig } from '../src/index';
+import { parseConfig } from '../src/index';
 import type { ExecutionResult, TransferRequest } from '../src/remote';
 import { quoteShell } from '../src/protocol';
 import { connectMcpServer, startMcpServer } from './mcp-fixture';
@@ -14,13 +14,17 @@ function text(result: Awaited<ReturnType<Client['callTool']>>): string[] {
   return (result.content as { type: string; text: string }[]).map(content => content.text);
 }
 
+const target = { host: 'example.com', user: 'test' };
+const singleTarget = () => parseConfig({ targets: { web: target } }, process.cwd());
+const severalTargets = () => parseConfig({ targets: { web: target, db: { ...target, disableSudo: true } } }, process.cwd());
+
 describe('MCP tool results', () => {
   let client: Client;
   let outcome: ExecutionResult;
 
   beforeEach(async () => {
     outcome = { stdout: '', stderr: '', code: 0 };
-    client = await connectMcpServer(resolveRuntimeConfig({}, {}), async () => outcome);
+    client = await connectMcpServer(singleTarget(), async () => outcome);
   });
   afterEach(async () => { await client?.close(); });
 
@@ -40,6 +44,48 @@ describe('MCP tool results', () => {
     const schema = tools.find(tool => tool.name === 'wait')!.inputSchema;
     expect(Object.keys(schema.properties!).sort()).toEqual(['taskId', 'waitMs']);
     expect(schema.required).toEqual(['taskId']);
+  });
+
+  it('requires a target from the targets each tool can use when several are configured', async () => {
+    const several = await connectMcpServer(severalTargets(), async () => outcome);
+    try {
+      const { tools } = await several.listTools();
+      const schema = (name: string) => tools.find(tool => tool.name === name)!.inputSchema;
+      for (const [name, targets] of [['exec', ['web', 'db']], ['sudo-exec', ['web']], ['upload', ['web', 'db']], ['download', ['web', 'db']]] as const) {
+        expect(schema(name).properties!.target).toMatchObject({ enum: targets });
+        expect(schema(name).required).toContain('target');
+      }
+      expect(schema('wait').properties).not.toHaveProperty('target');
+    } finally {
+      await several.close();
+    }
+  });
+
+  it('passes the selected target to execution and refuses sudo where the target disables it', async () => {
+    const commands: { target: string; sudo: boolean }[] = [];
+    const transfers: { target: string; sudo?: boolean }[] = [];
+    const several = await connectMcpServer(severalTargets(), async (_command, options) => {
+      commands.push({ target: options.target, sudo: options.sudo === true });
+      return outcome;
+    }, undefined, async (selected, request) => {
+      transfers.push({ target: selected, sudo: request.sudo });
+      return { direction: request.direction, bytes: 0, path: request.remotePath };
+    });
+    try {
+      expect((await several.callTool({ name: 'exec', arguments: { target: 'db', command: 'whoami' } })).isError).not.toBe(true);
+      expect((await several.callTool({ name: 'sudo-exec', arguments: { target: 'web', command: 'whoami' } })).isError).not.toBe(true);
+      await expect(several.callTool({ name: 'exec', arguments: { command: 'whoami' } })).rejects.toThrow();
+      await expect(several.callTool({ name: 'sudo-exec', arguments: { target: 'db', command: 'whoami' } })).rejects.toThrow();
+      expect(commands).toEqual([{ target: 'db', sudo: false }, { target: 'web', sudo: true }]);
+
+      const paths = { localPath: 'local.bin', remotePath: '/srv/file' };
+      expect((await several.callTool({ name: 'upload', arguments: { target: 'db', ...paths, sudo: true } })).isError).toBe(true);
+      expect((await several.callTool({ name: 'download', arguments: { target: 'db', ...paths } })).isError).not.toBe(true);
+      expect((await several.callTool({ name: 'upload', arguments: { target: 'web', ...paths, sudo: true } })).isError).not.toBe(true);
+      expect(transfers).toEqual([{ target: 'db', sudo: false }, { target: 'web', sudo: true }]);
+    } finally {
+      await several.close();
+    }
   });
 
   it('returns stdout verbatim without deduplicating lines or stripping terminal data', async () => {
@@ -83,7 +129,7 @@ describe('MCP tool results', () => {
 
 describe('MCP task continuation', () => {
   it('routes wait windows to the existing task and preserves output through a nonzero completion', async () => {
-    const config = resolveRuntimeConfig({}, {});
+    const config = singleTarget();
     const taskId = 'synthetic-task';
     const runs: { command: string; waitMs: number }[] = [];
     const waits: { taskId: string; waitMs: number }[] = [];
@@ -122,12 +168,12 @@ describe('MCP task continuation', () => {
   });
 
   it('routes a running transfer to wait and reports the completed copy without file content', async () => {
-    const config = resolveRuntimeConfig({}, {});
+    const config = singleTarget();
     const taskId = 'synthetic-transfer';
     const transfers: { request: TransferRequest; waitMs: number }[] = [];
     const client = await connectMcpServer(config, async () => { throw new Error('Unexpected command'); }, async id => (
       { direction: 'upload', bytes: 4096, path: `/srv/${id}` }
-    ), async (request, waitMs) => {
+    ), async (_target, request, waitMs) => {
       transfers.push({ request, waitMs });
       return { status: 'running', taskId, direction: request.direction, transferred: 1024, size: 4096 };
     });
@@ -166,10 +212,10 @@ describe.skipIf(!nativeTests)('native SSH to MCP result integration', () => {
   beforeEach(async () => {
     home = await mkdtemp(join(tmpdir(), 'ssh-mcp-results-'));
     server = await startShellServer({ home });
-    client = await startMcpServer([
-      '--host=127.0.0.1', `--port=${server.port}`, '--user=test', '--password=test',
-      '--timeout=60000', '--maxChars=none', `--stateDir=${join(home, 'tasks')}`,
-    ]);
+    client = await startMcpServer({
+      timeout: 60000, maxChars: 0,
+      targets: { local: { host: '127.0.0.1', port: server.port, user: 'test', stateDir: join(home, 'tasks') } },
+    });
   });
   afterEach(async () => {
     try {
@@ -189,6 +235,43 @@ describe.skipIf(!nativeTests)('native SSH to MCP result integration', () => {
     expect(next.isError).not.toBe(true);
     expect(text(next)).toEqual(['next']);
   }, 30000);
+
+  it('runs each command on its target and continues a task through the target that owns it', async () => {
+    const otherHome = await mkdtemp(join(tmpdir(), 'ssh-mcp-results-'));
+    const other = await startShellServer({ home: otherHome });
+    let routed: Client | undefined;
+    try {
+      routed = await startMcpServer({
+        timeout: 60000, maxChars: 0,
+        targets: {
+          first: { host: '127.0.0.1', port: server.port, user: 'test', stateDir: join(home, 'routed') },
+          second: { host: '127.0.0.1', port: other.port, user: 'test', stateDir: join(otherHome, 'routed') },
+        },
+      });
+      const first = await routed.callTool({ name: 'exec', arguments: { target: 'first', command: outputCommand('first') } });
+      expect(text(first)).toEqual(['first']);
+
+      const delayed = process.platform === 'win32'
+        ? powershell(`$ProgressPreference='SilentlyContinue'; Start-Sleep -Milliseconds 1000; [Console]::Out.Write('second')`)
+        : `sleep 1; ${outputCommand('second')}`;
+      const running = await routed.callTool({ name: 'exec', arguments: { target: 'second', command: delayed, waitMs: 1 } });
+      expect(running.structuredContent).toEqual({ status: 'running', taskId: expect.any(String) });
+      const { taskId } = running.structuredContent as { taskId: string };
+      const completed = await routed.callTool({ name: 'wait', arguments: { taskId, waitMs: 0 } });
+      expect(completed.isError).not.toBe(true);
+      expect([...text(running).slice(1), ...text(completed)].join('')).toBe('second');
+      for (const directory of [join(home, 'routed'), join(otherHome, 'routed')]) {
+        expect((await readdir(directory, { withFileTypes: true })).filter(entry => entry.isDirectory())).toHaveLength(1);
+      }
+    } finally {
+      try {
+        await routed?.close();
+      } finally {
+        await other.close();
+        await rm(otherHome, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 });
+      }
+    }
+  }, 120000);
 
   it('continues a gated command through real stdio without losing output or repeating its side effect', async () => {
     const counter = join(home, 'counter');
