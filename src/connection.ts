@@ -1,7 +1,10 @@
 import { Client } from 'ssh2';
 import { setTimeout as delay } from 'timers/promises';
+import type { Socket } from 'net';
 import type { ClientChannel, ConnectConfig, SFTPWrapper } from 'ssh2';
 import type { ControlCommand } from './protocol';
+
+type ClientWithSocket = Client & { _sock?: Socket };
 
 export interface SSHConfig {
   host: string;
@@ -163,7 +166,7 @@ export class SSHConnectionManager {
 
   isConnected(): boolean {
     if (!this.conn || this.connectedClient !== this.conn) return false;
-    const socket = (this.conn as Client & { _sock?: { destroyed?: boolean; writable?: boolean } })._sock;
+    const socket = (this.conn as ClientWithSocket)._sock;
     return socket !== undefined && socket.destroyed !== true && socket.writable !== false;
   }
 
@@ -479,6 +482,12 @@ export class SSHConnectionManager {
           return;
         }
         clearCurrent();
+        // decision: close a socket stalled after EOF; not use Client.destroy() because ssh2 skips it after EOF.
+        // revisit when the supported Bun versions close sockets with queued writes on EOF, or ssh2 can destroy them directly.
+        const socket = (client as ClientWithSocket)._sock;
+        queueMicrotask(() => {
+          if (socket && !socket.destroyed && socket.writableLength > 0) socket.destroy();
+        });
       };
       const onClose = () => {
         if (!ready) {
