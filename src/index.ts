@@ -324,8 +324,8 @@ export function createServer(config: RuntimeConfig, execution: Execution): McpSe
   const server = new McpServer({
     name: 'SSH MCP Server',
     version: '1.5.0',
+  }, {
     capabilities: {
-      resources: {},
       tools: {},
     },
   });
@@ -339,64 +339,77 @@ export function createServer(config: RuntimeConfig, execution: Execution): McpSe
   // decision: list targets only as the tool argument enum; not a listing tool or server instructions because the schema is always visible at call time and validated.
   // revisit when the target count makes the repeated enum a material share of tool context.
   // decision: omit target when one target is configured; not require it because a single target leaves nothing to choose.
-  const targetField = (choices: string[]) => names.length > 1
-    ? { target: z.enum(choices as [string, ...string[]]).describe('SSH target to operate on') }
-    : {};
   const selected = (target: string | undefined) => target ?? names[0];
+  const withTarget = (choices: string[], fields: Record<string, z.ZodType>): Record<string, z.ZodType> => (
+    names.length > 1
+      ? { target: z.enum(choices as [string, ...string[]]).describe('SSH target to operate on'), ...fields }
+      : fields
+  );
 
-  server.tool(
+  type CommandArgs = { target?: string; command: string; description?: string; waitMs?: number };
+  type TransferArgs = { target?: string; localPath: string; remotePath: string; sudo?: boolean; waitMs?: number };
+
+  server.registerTool(
     "exec",
-    "Execute a remote shell command. If still running, use wait with the returned taskId; do not resubmit the command.",
     {
-      ...targetField(names),
-      command: z.string().describe("Shell command to execute on the remote SSH server"),
-      description: z.string().optional().describe("Optional description of what this command will do"),
-      waitMs,
+      description: "Execute a remote shell command. If still running, use wait with the returned taskId; do not resubmit the command.",
+      inputSchema: withTarget(names, {
+        command: z.string().describe("Shell command to execute on the remote SSH server"),
+        description: z.string().optional().describe("Optional description of what this command will do"),
+        waitMs,
+      }),
     },
-    async ({ target, command, description, waitMs }, extra) => {
+    async (args, extra) => {
+      const { target, command, description, waitMs } = args as CommandArgs;
       const sanitizedCommand = sanitizeCommand(command, config.maxChars);
       const commandWithDescription = description
         ? `${sanitizedCommand} # ${description.replace(/#/g, '\\#')}`
         : sanitizedCommand;
       return toolResult(await execution.execute(selected(target), commandWithDescription, waitMs ?? config.timeout, { signal: extra.signal }));
-    }
+    },
   );
 
   if (sudoNames.length) {
-    server.tool(
+    server.registerTool(
       "sudo-exec",
-      "Execute a remote shell command using sudo, with the configured password or passwordless sudo. Continue a running task with wait; do not resubmit.",
       {
-        ...targetField(sudoNames),
-        command: z.string().describe("Shell command to execute with sudo on the remote SSH server"),
-        description: z.string().optional().describe("Optional description of what this command will do"),
-        waitMs,
+        description: "Execute a remote shell command using sudo, with the configured password or passwordless sudo. Continue a running task with wait; do not resubmit.",
+        inputSchema: withTarget(sudoNames, {
+          command: z.string().describe("Shell command to execute with sudo on the remote SSH server"),
+          description: z.string().optional().describe("Optional description of what this command will do"),
+          waitMs,
+        }),
       },
-      async ({ target, command, description, waitMs }, extra) => {
+      async (args, extra) => {
+        const { target, command, description, waitMs } = args as CommandArgs;
         const sanitizedCommand = sanitizeCommand(command, config.maxChars);
         const commandWithDescription = description
           ? `${sanitizedCommand} # ${description.replace(/#/g, '\\#')}`
           : sanitizedCommand;
         return toolResult(await execution.execute(selected(target), commandWithDescription, waitMs ?? config.timeout, { sudo: true, signal: extra.signal }));
-      }
+      },
     );
   }
   // decision: copy files between local and remote paths over SFTP; not return or accept content because files must not pass through model context.
-  const transferFields = {
-    ...targetField(names),
-    localPath: z.string().min(1).describe('File path on the MCP server host; relative paths use the server working directory'),
-    remotePath: z.string().min(1).describe('Remote file path; ~/ and relative paths use the SSH account home. Windows accepts C:/ style paths'),
+  const transferFields: Record<string, z.ZodType> = {
+    ...withTarget(names, {
+      localPath: z.string().min(1).describe('File path on the MCP server host; relative paths use the server working directory'),
+      remotePath: z.string().min(1).describe('Remote file path; ~/ and relative paths use the SSH account home. Windows accepts C:/ style paths'),
+      waitMs,
+    }),
     ...(sudoNames.length ? { sudo: z.boolean().optional().describe('Linux only: copy as root with the sudo-exec elevation, staging content in the task directory') } : {}),
-    waitMs,
   };
   for (const direction of ['upload', 'download'] as const) {
-    server.tool(
+    server.registerTool(
       direction,
-      direction === 'upload'
-        ? 'Upload a local file to the remote host over SFTP, replacing the remote file in place. If still running, use wait with the returned taskId; do not resubmit.'
-        : 'Download a remote file over SFTP, replacing the local file. If still running, use wait with the returned taskId; do not resubmit.',
-      transferFields,
-      async ({ target, localPath, remotePath, sudo, waitMs }, extra) => {
+      {
+        description: direction === 'upload'
+          ? 'Upload a local file to the remote host over SFTP, replacing the remote file in place. If still running, use wait with the returned taskId; do not resubmit.'
+          : 'Download a remote file over SFTP, replacing the local file. If still running, use wait with the returned taskId; do not resubmit.',
+        inputSchema: transferFields,
+      },
+      async (args, extra) => {
+        const { target, localPath, remotePath, sudo, waitMs } = args as TransferArgs;
         const name = selected(target);
         if (sudo === true && config.targets[name].disableSudo) {
           throw new McpError(ErrorCode.InvalidParams, `sudo is disabled for target ${name}`);
@@ -405,12 +418,14 @@ export function createServer(config: RuntimeConfig, execution: Execution): McpSe
       },
     );
   }
-  server.tool(
+  server.registerTool(
     'wait',
-    'Continue an exec, sudo-exec, upload or download task and return new output or progress. Repeat wait while running; never starts a new command or transfer.',
     {
-      taskId: z.string().min(1).describe('Task ID returned by exec, sudo-exec, upload, download or wait'),
-      waitMs,
+      description: 'Continue an exec, sudo-exec, upload or download task and return new output or progress. Repeat wait while running; never starts a new command or transfer.',
+      inputSchema: {
+        taskId: z.string().min(1).describe('Task ID returned by exec, sudo-exec, upload, download or wait'),
+        waitMs,
+      },
     },
     async ({ taskId, waitMs }, extra) => taskResult(await execution.wait(taskId, waitMs ?? config.timeout, extra.signal)),
   );

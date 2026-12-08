@@ -12,10 +12,10 @@ permissions:
 
 jobs:
   test:
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-26.04
     services:
       sshd:
-        image: lscr.io/linuxserver/openssh-server:latest
+        image: lscr.io/linuxserver/openssh-server:10.3_p1-r2-ls246
         env:
           USER_NAME: test
           PASSWORD_ACCESS: "true"
@@ -29,8 +29,10 @@ jobs:
           --health-timeout=2s
           --health-retries=30
     steps:
-      - uses: actions/checkout@v4
-      - uses: oven-sh/setup-bun@v2
+      - uses: actions/checkout@v7.0.1
+      - uses: oven-sh/setup-bun@v2.2.0
+        with:
+          bun-version-file: package.json
       - run: bun install --frozen-lockfile
       - name: Wait for sshd
         run: |
@@ -55,10 +57,12 @@ jobs:
         run: bun run test:native
 
   windows:
-    runs-on: windows-latest
+    runs-on: windows-2025
     steps:
-      - uses: actions/checkout@v4
-      - uses: oven-sh/setup-bun@v2
+      - uses: actions/checkout@v7.0.1
+      - uses: oven-sh/setup-bun@v2.2.0
+        with:
+          bun-version-file: package.json
       - run: bun install --frozen-lockfile
       - name: Typecheck
         run: bun run typecheck
@@ -70,12 +74,14 @@ jobs:
   publish:
     needs: [test, windows]
     if: github.ref == 'refs/heads/main' && (github.event_name == 'push' || github.event_name == 'workflow_dispatch')
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-26.04
     permissions:
       contents: write
     steps:
-      - uses: actions/checkout@v4
-      - uses: oven-sh/setup-bun@v2
+      - uses: actions/checkout@v7.0.1
+      - uses: oven-sh/setup-bun@v2.2.0
+        with:
+          bun-version-file: package.json
       - run: bun install --frozen-lockfile
       # decision: generate versions only in the publishing checkout; not commit version bumps because those commits would retrigger the push workflow.
       - name: Assign CI package version

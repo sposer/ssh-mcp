@@ -91,7 +91,7 @@ Command length and default wait settings are documented in [Client Setup](#clien
 
 ## Installation
 
-Bun 1.3 or newer is required for dependency management and execution. Normal use runs the published `ssh-mcp.tgz` release asset directly from public [GitHub Releases](https://github.com/sposer/ssh-mcp/releases); no repository clone, local build, or `cwd` setting is required.
+Bun 1.4 or newer is required for dependency management and execution. Normal use runs the published `ssh-mcp.tgz` release asset directly from public [GitHub Releases](https://github.com/sposer/ssh-mcp/releases); no repository clone, local build, or `cwd` setting is required.
 
 ```bash
 bunx --bun --package "@craft/ssh-mcp@https://github.com/sposer/ssh-mcp/releases/latest/download/ssh-mcp.tgz" ssh-mcp --config=/path/to/targets.json
@@ -400,7 +400,7 @@ The single [CI workflow](.github/workflows/ci.yml) validates and publishes this 
 
 ### Prerequisites
 
-- GitHub Actions must be enabled on `sposer/ssh-mcp` with `ubuntu-latest` and `windows-latest` runners, including container service support on Linux for the disposable SSH service.
+- GitHub Actions must be enabled on `sposer/ssh-mcp` with `ubuntu-26.04` and `windows-2025` runners, including container service support on Linux for the disposable SSH service.
 - The `publish` job uses the default built-in `github.token` (`GH_TOKEN`) with job-level `contents: write` permission to create GitHub Releases and upload assets; no custom access token or repository secret is required.
 
 ### Version and publication lifecycle

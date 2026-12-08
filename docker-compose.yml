@@ -1,6 +1,6 @@
 services:
   ssh:
-    image: lscr.io/linuxserver/openssh-server:latest
+    image: lscr.io/linuxserver/openssh-server:10.3_p1-r2-ls246
     environment:
       - USER_NAME=test
       - PASSWORD_ACCESS=true

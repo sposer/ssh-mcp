@@ -74,8 +74,8 @@ describe('MCP tool results', () => {
     try {
       expect((await several.callTool({ name: 'exec', arguments: { target: 'db', command: 'whoami' } })).isError).not.toBe(true);
       expect((await several.callTool({ name: 'sudo-exec', arguments: { target: 'web', command: 'whoami' } })).isError).not.toBe(true);
-      await expect(several.callTool({ name: 'exec', arguments: { command: 'whoami' } })).rejects.toThrow();
-      await expect(several.callTool({ name: 'sudo-exec', arguments: { target: 'db', command: 'whoami' } })).rejects.toThrow();
+      expect((await several.callTool({ name: 'exec', arguments: { command: 'whoami' } })).isError).toBe(true);
+      expect((await several.callTool({ name: 'sudo-exec', arguments: { target: 'db', command: 'whoami' } })).isError).toBe(true);
       expect(commands).toEqual([{ target: 'db', sudo: false }, { target: 'web', sudo: true }]);
 
       const paths = { localPath: 'local.bin', remotePath: '/srv/file' };

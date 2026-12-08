@@ -18,7 +18,7 @@
 
 ## 开发与验证
 
-- 使用 Bun 1.3 或更新版本；依赖和脚本以 `package.json`、`bun.lock` 为准
+- 使用 Bun 1.4 或更新版本；工具链精确版本、依赖和脚本以 `package.json`、`bun.lock` 为准
 - 安装依赖使用 `bun install --frozen-lockfile`
 - TypeScript 启用严格检查，遵循相邻代码风格；项目没有配置格式化或 lint 脚本
 - 默认 `bun test` 只运行进程内测试，不启动子进程或本机 shell；先运行行为所有者的测试，例如 `bun test ./test/config.test.ts ./test/results.test.ts`
